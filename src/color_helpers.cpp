@@ -856,6 +856,25 @@ glm::vec3 calcScanoutGain( EOTF sourceEOTF, EOTF destEOTF, const nightmode_t & n
     return calcNightModeMult( nightmode );
 }
 
+bool BIsPlausibleColorimetry( const displaycolorimetry_t & colorimetry )
+{
+    const auto & [ r, g, b ] = colorimetry.primaries;
+    const glm::vec2 & white = colorimetry.white;
+
+    auto isWhiteLeftOf = [&]( const glm::vec2 & from, const glm::vec2 & to )
+    {
+        const glm::vec2 edge = to - from;
+        const glm::vec2 toWhite = white - from;
+        return edge.x * toWhite.y - edge.y * toWhite.x > 0.f;
+    };
+
+    if ( !isWhiteLeftOf( r, g ) || !isWhiteLeftOf( g, b ) || !isWhiteLeftOf( b, r ) )
+        return false;
+
+    // Rotated primaries get this far because they keep the winding of correct ones.
+    return r.x > g.x && r.x > b.x && g.y > r.y && g.y > b.y;
+}
+
 bool BIsWideGamut( const displaycolorimetry_t & nativeDisplayOutput )
 {
     // Use red as a sentinal for a wide-gamut display

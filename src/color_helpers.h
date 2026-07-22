@@ -386,6 +386,8 @@ void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
 	const colormapping_t & mapping, const nightmode_t & nightmode, const tonemapping_t & tonemapping,                   \
 	const lut3d_t * pLook, float flGain )
 
+bool BIsPlausibleColorimetry( const displaycolorimetry_t & colorimetry );
+
 // Build colorimetry and a gamut mapping for the given SDR configuration
 // Note: the output colorimetry will use the native display's white point
 // Only the color gamut will change

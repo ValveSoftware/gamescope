@@ -3563,12 +3563,24 @@ namespace gamescope
 			const di_edid_chromaticity_coords *pChroma = di_edid_get_chromaticity_coords( pEdid );
 			if ( pChroma && pChroma->red_x != 0.0f )
 			{
-				drm_log.infof( "[colorimetry]: EDID with colorimetry detected. Using it" );
-				m_Mutable.DisplayColorimetry = displaycolorimetry_t
+				const displaycolorimetry_t edidColorimetry
 				{
 					.primaries = { { pChroma->red_x, pChroma->red_y }, { pChroma->green_x, pChroma->green_y }, { pChroma->blue_x, pChroma->blue_y } },
 					.white = { pChroma->white_x, pChroma->white_y },
 				};
+
+				if ( BIsPlausibleColorimetry( edidColorimetry ) )
+				{
+					drm_log.infof( "[colorimetry]: EDID with colorimetry detected. Using it" );
+					m_Mutable.DisplayColorimetry = edidColorimetry;
+				}
+				else
+				{
+					drm_log.warnf( "[colorimetry]: EDID colorimetry is implausible, assuming 709 instead of r %f %f g %f %f b %f %f w %f %f",
+						pChroma->red_x, pChroma->red_y, pChroma->green_x, pChroma->green_y,
+						pChroma->blue_x, pChroma->blue_y, pChroma->white_x, pChroma->white_y );
+					m_Mutable.DisplayColorimetry = displaycolorimetry_709;
+				}
 			}
 			else
 			{
