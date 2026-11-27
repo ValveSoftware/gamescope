@@ -6847,7 +6847,7 @@ static void x11_set_selection_owner(xwayland_ctx_t *ctx, std::string contents, G
 	XSetSelectionOwner(ctx->dpy, target, ctx->ourWindow, CurrentTime);
 }
 
-void gamescope_set_selection(std::string contents, GamescopeSelection eSelection)
+static void gamescope_set_x11_selection(std::string contents, GamescopeSelection eSelection)
 {
 	if (eSelection == GAMESCOPE_SELECTION_CLIPBOARD)
 	{
@@ -6866,6 +6866,51 @@ void gamescope_set_selection(std::string contents, GamescopeSelection eSelection
 		if (ctx)
 			x11_set_selection_owner(ctx, contents, eSelection);
 	}
+}
+
+// Text a Wayland client copied that the steamcompmgr thread has yet to apply.
+static std::atomic<std::shared_ptr<std::string>> s_pWaylandSelection;
+
+void gamescope_set_selection(std::string contents, GamescopeSelection eSelection)
+{
+	gamescope_set_x11_selection(contents, eSelection);
+
+	// Offer it to Wayland clients too.
+	if (eSelection == GAMESCOPE_SELECTION_CLIPBOARD)
+		wlserver_set_clipboard(contents);
+}
+
+void gamescope_set_selection_from_wayland(std::shared_ptr<std::string> contents)
+{
+	// Called under the wlserver lock, X11 and the backend are left to the steamcompmgr thread.
+	s_pWaylandSelection = contents;
+	if (contents)
+		nudge_steamcompmgr();
+}
+
+static void apply_wayland_selection()
+{
+	std::shared_ptr<std::string> contents = s_pWaylandSelection.exchange(nullptr);
+	if (!contents)
+		return;
+
+	// The Wayland client already owns the seat selection, only X11 and the host need it.
+	gamescope_set_x11_selection(*contents, GAMESCOPE_SELECTION_CLIPBOARD);
+
+	gamescope_xwayland_server_t *server = NULL;
+	for (int i = 0; (server = wlserver_get_xwayland_server(i)); i++)
+	{
+		xwayland_ctx_t *ctx = server->ctx.get();
+		if (ctx)
+			XFlush(ctx->dpy);
+	}
+
+	gamescope::INestedHints *hints = nullptr;
+	if (auto connector = GetBackend()->GetCurrentConnector())
+		hints = connector->GetNestedHints();
+
+	if (hints)
+		hints->SetSelection(contents, GAMESCOPE_SELECTION_CLIPBOARD);
 }
 
 void gamescope_set_reshade_effect(std::string effect_path)
@@ -6964,6 +7009,8 @@ handle_selection_notify(xwayland_ctx_t *ctx, XSelectionEvent *ev)
 				if ( hints )
 				{
 					hints->SetSelection( szContents, GAMESCOPE_SELECTION_CLIPBOARD );
+					// The host may not echo this back, offer it to Wayland clients ourselves.
+					wlserver_set_clipboard( *szContents );
 				}
 				else
 				{
@@ -10593,6 +10640,8 @@ steamcompmgr_main(int argc, char **argv)
 		}
 
 		g_SteamCompMgrWaiter.PollEvents();
+
+		apply_wayland_selection();
 
 		bool vblank = false;
 		if ( std::optional<gamescope::VBlankTime> pendingVBlank = GetVBlankTimer().ProcessVBlank() )
