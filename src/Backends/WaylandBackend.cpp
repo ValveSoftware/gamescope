@@ -1299,14 +1299,6 @@ namespace gamescope
 
         if ( uIconPixels && uIconPixels->size() >= 3 )
         {
-            xdg_toplevel_icon_v1 *pIcon = xdg_toplevel_icon_manager_v1_create_icon( m_pBackend->GetToplevelIconManager() );
-            if ( !pIcon )
-            {
-                xdg_log.errorf( "Failed to create xdg_toplevel_icon_v1" );
-                return;
-            }
-            defer( xdg_toplevel_icon_v1_destroy( pIcon ) );
-
             const uint32_t uWidth  = ( *uIconPixels )[0];
             const uint32_t uHeight = ( *uIconPixels )[1];
 
@@ -1325,6 +1317,15 @@ namespace gamescope
 
             wl_buffer *pBuffer = wl_shm_pool_create_buffer( pPool, 0, uWidth, uHeight, uStride, WL_SHM_FORMAT_ARGB8888 );
             defer( wl_buffer_destroy( pBuffer ) );
+
+            // Created last so it is destroyed before its buffer.
+            xdg_toplevel_icon_v1 *pIcon = xdg_toplevel_icon_manager_v1_create_icon( m_pBackend->GetToplevelIconManager() );
+            if ( !pIcon )
+            {
+                xdg_log.errorf( "Failed to create xdg_toplevel_icon_v1" );
+                return;
+            }
+            defer( xdg_toplevel_icon_v1_destroy( pIcon ) );
 
             xdg_toplevel_icon_v1_add_buffer( pIcon, pBuffer, 1 );
 
