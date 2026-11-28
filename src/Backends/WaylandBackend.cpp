@@ -1297,7 +1297,8 @@ namespace gamescope
         if ( !m_pBackend->GetToplevelIconManager() )
             return;
 
-        if ( uIconPixels && uIconPixels->size() >= 3 )
+        // xdg_toplevel_icon_v1 only takes square buffers.
+        if ( uIconPixels && uIconPixels->size() >= 3 && ( *uIconPixels )[0] == ( *uIconPixels )[1] )
         {
             const uint32_t uWidth  = ( *uIconPixels )[0];
             const uint32_t uHeight = ( *uIconPixels )[1];
