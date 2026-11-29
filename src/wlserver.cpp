@@ -2,6 +2,7 @@
 #define _GNU_SOURCE 1
 
 #include <assert.h>
+#include <map>
 #include <stdlib.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -25,6 +26,7 @@
 
 #include "wlr_begin.hpp"
 #include <wlr/backend.h>
+#include <wlr/backend/headless.h>
 #if HAVE_DRM
 #include <wlr/backend/libinput.h>
 #endif
@@ -47,7 +49,6 @@
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_color_management_v1.h>
-#include <wlr/backend/headless.h>
 #include <wlr/util/region.h>
 #include "wlr_end.hpp"
 
@@ -801,15 +802,73 @@ wlserver_surface_hdr_colorspace(struct wlr_surface *surface)
 	if (!desc)
 		return std::nullopt;
 
-	if (desc->tf_named == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ &&
-		desc->primaries_named == WP_COLOR_MANAGER_V1_PRIMARIES_BT2020)
+	if ( desc->tf_named == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ )
 		return GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ;
 
-	if (desc->tf_named == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR &&
-		desc->primaries_named == WP_COLOR_MANAGER_V1_PRIMARIES_SRGB)
+	if ( desc->tf_named == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR )
 		return GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB;
 
 	return std::nullopt;
+}
+
+// std::map: entries are never moved, and the output keeps a pointer to one.
+static std::map<struct wlr_output *, struct wlr_output_image_description> s_HeadlessImageDescriptions;
+
+static void SetOutputHDRImageDescription( struct wlr_output *output,
+	struct wlr_output_state *state, bool aExposeHDR )
+{
+	if ( aExposeHDR )
+	{
+		output->supported_primaries |= WLR_COLOR_NAMED_PRIMARIES_BT2020;
+		output->supported_transfer_functions |= WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ;
+	}
+	else
+	{
+		output->supported_primaries &= ~WLR_COLOR_NAMED_PRIMARIES_BT2020;
+		output->supported_transfer_functions &= ~WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ;
+	}
+
+	if ( wlr_output_is_headless( output ) )
+	{
+		// The headless backend supports no image description in a commit.
+		if ( aExposeHDR )
+		{
+			struct wlr_output_image_description imageDesc = {};
+			imageDesc.primaries = WLR_COLOR_NAMED_PRIMARIES_BT2020;
+			imageDesc.transfer_function = WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ;
+			s_HeadlessImageDescriptions[output] = imageDesc;
+			output->image_description = &s_HeadlessImageDescriptions[output];
+		}
+		else
+		{
+			output->image_description = nullptr;
+		}
+		return;
+	}
+
+	if ( aExposeHDR )
+	{
+		struct wlr_output_image_description imageDesc = {};
+		imageDesc.primaries = WLR_COLOR_NAMED_PRIMARIES_BT2020;
+		imageDesc.transfer_function = WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ;
+		wlr_output_state_set_image_description( state, &imageDesc );
+	}
+	else
+	{
+		wlr_output_state_set_image_description( state, nullptr );
+	}
+
+	if ( !wlr_output_commit_state( output, state ) )
+		wl_log.errorf( "Failed to commit HDR image description" );
+}
+
+void wlserver_set_hdr_output( bool aExposeHDR )
+{
+	for ( auto& server : wlserver.wlr.xwayland_servers )
+	{
+		if ( server && server->get_output() && server->get_output_state() )
+			SetOutputHDRImageDescription( server->get_output(), server->get_output_state(), aExposeHDR );
+	}
 }
 
 static void wlserver_new_surface(struct wl_listener *l, void *data)
@@ -2104,6 +2163,10 @@ gamescope_xwayland_server_t::gamescope_xwayland_server_t(wl_display *display, in
 		abort();
 	}
 
+	if ( gamescope::IBackendConnector *pConn = GetBackend()->GetCurrentConnector() )
+		if ( pConn->GetHDRInfo().bExposeHDRSupport || g_bForceHDRSupportDebug )
+			SetOutputHDRImageDescription( output, output_state, true );
+
 	update_output_info();
 
 	wlr_output_create_global(output, wlserver.display);
@@ -2486,6 +2549,34 @@ bool wlserver_init( void ) {
 	create_gamescope_private();
 
 	create_presentation_time();
+
+	{
+		static const enum wp_color_manager_v1_render_intent kRenderIntents[] = {
+			WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL,
+		};
+		static const enum wp_color_manager_v1_transfer_function kTransferFunctions[] = {
+			WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
+			WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR,
+		};
+		static const enum wp_color_manager_v1_primaries kPrimaries[] = {
+			WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
+			WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+		};
+
+		struct wlr_color_manager_v1_options colorOptions = {};
+		colorOptions.features.parametric = true;
+		colorOptions.render_intents = kRenderIntents;
+		colorOptions.render_intents_len = 1;
+		colorOptions.transfer_functions = kTransferFunctions;
+		colorOptions.transfer_functions_len = 2;
+		colorOptions.primaries = kPrimaries;
+		colorOptions.primaries_len = 2;
+
+		wlserver.color_manager = wlr_color_manager_v1_create( wlserver.display, 1, &colorOptions );
+		if ( !wlserver.color_manager )
+			wl_log.errorf( "Failed to create color manager" );
+
+	}
 
 	// Have to make this old ancient thing for compat with older XWayland.
 	// Someday, he will be purged.
