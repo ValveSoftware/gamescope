@@ -1834,6 +1834,7 @@ import_commit (
 
 	commit->win_seq = w->seq;
 	commit->surf = surf;
+	commit->surfaceColorspace = wlserver_surface_hdr_colorspace( surf );
 	commit->buf = buf;
 	commit->async = async;
 	commit->fifo = fifo;
@@ -2719,7 +2720,10 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 	layer->tex = pTex;
 	layer->filter = parentLayer->filter;
 
-	if ( pTex->isYcbcr() )
+	if ( std::optional<GamescopeAppTextureColorspace> hdrColorspace =
+	         wlserver_surface_hdr_colorspace( surface ) )
+		layer->colorspace = *hdrColorspace;
+	else if ( pTex->isYcbcr() )
 		layer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU;
 	else
 		layer->colorspace = VkColorSpaceToGamescopeAppTextureColorSpace(
@@ -10861,7 +10865,6 @@ steamcompmgr_main(int argc, char **argv)
 			{
 				vulkan_remake_output_images();
 			}
-
 
 			{
 				gamescope_xwayland_server_t *server = NULL;

@@ -25,7 +25,6 @@
 
 #include "wlr_begin.hpp"
 #include <wlr/backend.h>
-#include <wlr/backend/headless.h>
 #if HAVE_DRM
 #include <wlr/backend/libinput.h>
 #endif
@@ -47,6 +46,8 @@
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_color_management_v1.h>
+#include <wlr/backend/headless.h>
 #include <wlr/util/region.h>
 #include "wlr_end.hpp"
 
@@ -787,6 +788,28 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 	wl_list_remove( &surf->destroy.link );
 
 	delete surf;
+}
+
+std::optional<GamescopeAppTextureColorspace>
+wlserver_surface_hdr_colorspace(struct wlr_surface *surface)
+{
+	if (!surface)
+		return std::nullopt;
+
+	const struct wlr_image_description_v1_data *desc =
+		wlr_surface_get_image_description_v1_data(surface);
+	if (!desc)
+		return std::nullopt;
+
+	if (desc->tf_named == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ &&
+		desc->primaries_named == WP_COLOR_MANAGER_V1_PRIMARIES_BT2020)
+		return GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ;
+
+	if (desc->tf_named == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR &&
+		desc->primaries_named == WP_COLOR_MANAGER_V1_PRIMARIES_SRGB)
+		return GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB;
+
+	return std::nullopt;
 }
 
 static void wlserver_new_surface(struct wl_listener *l, void *data)

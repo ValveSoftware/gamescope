@@ -65,6 +65,8 @@ struct NonToplevelCommit_t
 	std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint;
 };
 
+std::optional<GamescopeAppTextureColorspace> wlserver_surface_hdr_colorspace(struct wlr_surface *surface);
+
 struct wlserver_content_override;
 
 bool wlserver_is_lock_held(void);
@@ -146,6 +148,7 @@ struct wlserver_t {
 
 		std::vector<std::unique_ptr<gamescope_xwayland_server_t>> xwayland_servers;
 	} wlr;
+
 	
 	struct wlr_surface *mouse_focus_surface;
 	struct wlr_surface *kb_focus_surface;
