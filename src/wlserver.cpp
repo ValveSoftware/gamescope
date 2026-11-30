@@ -49,6 +49,7 @@
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_color_management_v1.h>
+#include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/util/region.h>
 #include "wlr_end.hpp"
 
@@ -886,6 +887,9 @@ static void wlserver_new_surface(struct wl_listener *l, void *data)
 	wl_signal_add( &wlr_surf->events.commit, &wl_surface_info->commit );
 
 	wlr_surf->data = wl_surface_info;
+
+	if ( wlserver.fractional_scale_manager )
+		wlr_fractional_scale_v1_notify_scale( wlr_surf, 1.0 );
 
 	struct wlserver_x11_surface_info *s, *tmp;
 	wl_list_for_each_safe(s, tmp, &pending_surfaces, pending_link)
@@ -2576,6 +2580,9 @@ bool wlserver_init( void ) {
 		if ( !wlserver.color_manager )
 			wl_log.errorf( "Failed to create color manager" );
 
+		wlserver.fractional_scale_manager = wlr_fractional_scale_manager_v1_create( wlserver.display, 1 );
+		if ( !wlserver.fractional_scale_manager )
+			wl_log.errorf( "Failed to create fractional scale manager" );
 	}
 
 	// Have to make this old ancient thing for compat with older XWayland.

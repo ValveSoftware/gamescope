@@ -33,6 +33,7 @@
 struct _XDisplay;
 struct xwayland_ctx_t;
 struct wlr_color_manager_v1;
+struct wlr_fractional_scale_manager_v1;
 
 struct GamescopeAcquireTimelineState
 {
@@ -152,6 +153,7 @@ struct wlserver_t {
 	} wlr;
 
 	struct wlr_color_manager_v1 *color_manager = nullptr;
+	struct wlr_fractional_scale_manager_v1 *fractional_scale_manager = nullptr;
 	
 	struct wlr_surface *mouse_focus_surface;
 	struct wlr_surface *kb_focus_surface;
