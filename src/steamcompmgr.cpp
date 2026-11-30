@@ -139,6 +139,7 @@ gamescope::ConVar<bool> cv_vr_show_forwarded_overlays{ "vr_show_forwarded_overla
 
 std::string *g_pVROverlayKey = nullptr;
 bool g_bWasPartialComposite = false;
+extern bool g_bDisableClipboardSync;
 
 bool ShouldDrawCursor();
 
@@ -6849,6 +6850,9 @@ static void x11_set_selection_owner(xwayland_ctx_t *ctx, std::string contents, G
 
 void gamescope_set_selection(std::string contents, GamescopeSelection eSelection)
 {
+	if (g_bDisableClipboardSync)
+		return;
+
 	if (eSelection == GAMESCOPE_SELECTION_CLIPBOARD)
 	{
 		clipboard = contents;
@@ -9139,7 +9143,7 @@ void check_new_xdg_res()
 static void
 handle_xfixes_selection_notify( xwayland_ctx_t *ctx, XFixesSelectionNotifyEvent *event )
 {
-	if (event->owner == ctx->ourWindow)
+	if (g_bDisableClipboardSync || event->owner == ctx->ourWindow)
 	{
 		return;
 	}
