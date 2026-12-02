@@ -2799,9 +2799,6 @@ bool wlserver_init( void ) {
 	wlserver.wlr.seat = wlr_seat_create(wlserver.display, "seat0");
 	wlr_seat_set_capabilities( wlserver.wlr.seat, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_TOUCH );
 
-	s_RequestSetSelectionListener.notify = wlserver_handle_request_set_selection;
-	wl_signal_add( &wlserver.wlr.seat->events.request_set_selection, &s_RequestSetSelectionListener );
-
 	wl_log.infof("Running compositor on wayland display '%s'", wlserver.wl_display_name);
 
 	wlserver_lock();
@@ -2815,6 +2812,9 @@ bool wlserver_init( void ) {
 		wl_display_destroy(wlserver.display);
 		return false;
 	}
+
+	s_RequestSetSelectionListener.notify = wlserver_handle_request_set_selection;
+	wl_signal_add( &wlserver.wlr.seat->events.request_set_selection, &s_RequestSetSelectionListener );
 
 	wl_signal_emit( &wlserver.wlr.multi_backend->events.new_input, kbd );
 
@@ -3011,6 +3011,7 @@ void wlserver_run(void)
 	wl_list_remove( &wlserver.new_pointer_constraint.link );
 	wl_list_remove( &wlserver.new_xdg_toplevel.link );
 	wl_list_remove( &wlserver.new_layer_shell_surface.link );
+	wl_list_remove( &s_RequestSetSelectionListener.link );
 
 #if HAVE_SESSION
 	if ( wlserver.wlr.session )
