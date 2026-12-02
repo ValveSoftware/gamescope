@@ -9909,6 +9909,7 @@ void steamcompmgr_check_xdg(bool vblank, uint64_t vblank_idx)
 	}
 
 	check_new_non_toplevel_res();
+	check_new_xdg_res();
 
 	handle_done_commits_xdg( vblank, vblank_idx );
 
@@ -9936,8 +9937,6 @@ void steamcompmgr_check_xdg(bool vblank, uint64_t vblank_idx)
 
 		wlserver_unlock();
 	}
-
-	check_new_xdg_res();
 }
 
 void update_edid_prop()
@@ -11027,6 +11026,8 @@ steamcompmgr_main(int argc, char **argv)
 			gamescope_xwayland_server_t *server = NULL;
 			for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
 			{
+				// Import can add ready commits to the done list.
+				check_new_xwayland_res(server->ctx.get());
 				handle_done_commits_xwayland(server->ctx.get(), vblank, vblank_idx);
 
 				// When we have observed both a complete commit and a VBlank, we should request a new frame.
@@ -11085,13 +11086,6 @@ steamcompmgr_main(int argc, char **argv)
 		}
 
 		//
-
-		{
-			gamescope_xwayland_server_t *server = NULL;
-			for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
-				check_new_xwayland_res(server->ctx.get());
-		}
-
 
 		{
 			GamescopeAppTextureColorspace current_app_colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
