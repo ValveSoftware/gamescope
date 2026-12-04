@@ -2835,6 +2835,10 @@ namespace gamescope
 		if ( ofScriptMinCLL )
 			m_Mutable.HDR.uMinContentLightLevel = nits_to_u16_dark( *ofScriptMinCLL );
 
+		// Games read display luminance from the published EDID.
+		if ( m_Mutable.HDR.bExposeHDRSupport && ( ofScriptMaxCLL || ofScriptMaxFALL ) )
+			m_Mutable.HDR.bAlwaysPatchEdid = true;
+
 		// Generate a default HDR10 infoframe.
 		if ( m_Mutable.HDR.IsHDR10() )
 		{
