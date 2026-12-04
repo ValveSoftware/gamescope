@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <signal.h>
 #include <string.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -2021,12 +2022,15 @@ int wlsession_open_kms( const char *device_name ) {
 
 void wlsession_close_kms()
 {
+	// The session's libseat and udev events are dispatched under this lock.
+	wlserver_lock();
 	if ( wlserver.wlr.device )
 	{
 		wl_list_remove( &wlserver.wlr.device_change_listener.link );
 	}
 	wlr_session_close_file( wlserver.wlr.session, wlserver.wlr.device );
 	wlserver.wlr.device = nullptr;
+	wlserver_unlock();
 }
 
 #endif
@@ -2384,6 +2388,275 @@ void wlserver_set_keyboard_layout( const char *pszLayout )
 	cv_xkb_layout = std::string{ pszLayout };
 }
 
+///////////////////////////
+// Clipboard bridge
+///////////////////////////
+
+static const char *const s_pszClipboardTextMimeTypes[] =
+{
+	"text/plain;charset=utf-8",
+	"UTF8_STRING",
+	"text/plain",
+	"TEXT",
+	"STRING",
+};
+
+static constexpr size_t k_uMaxClipboardSize = 16 * 1024 * 1024;
+
+// Text of the selection that is currently set on the seat, as far as we know.
+// Protected by the wlserver lock.
+static std::string s_sWaylandClipboard;
+
+struct wlserver_clipboard_source : wlr_data_source
+{
+	std::shared_ptr<const std::string> pContents;
+};
+
+struct wlserver_clipboard_write
+{
+	int nFd = -1;
+	struct wl_event_source *pEventSource = nullptr;
+	std::shared_ptr<const std::string> pContents;
+	size_t uOffset = 0;
+};
+
+// Returns true once the transfer is over, whether it succeeded or not.
+static bool wlserver_clipboard_write_some( wlserver_clipboard_write *pWrite )
+{
+	// SIGPIPE is only ignored with --stats-path, and the reader can go away at any time.
+	sigset_t sigPipe, sigOld;
+	sigemptyset( &sigPipe );
+	sigaddset( &sigPipe, SIGPIPE );
+	pthread_sigmask( SIG_BLOCK, &sigPipe, &sigOld );
+
+	bool bDone = true;
+	while ( pWrite->uOffset < pWrite->pContents->size() )
+	{
+		ssize_t nWritten = write( pWrite->nFd, pWrite->pContents->data() + pWrite->uOffset, pWrite->pContents->size() - pWrite->uOffset );
+		if ( nWritten >= 0 )
+		{
+			pWrite->uOffset += nWritten;
+			continue;
+		}
+		if ( errno == EINTR )
+			continue;
+
+		bDone = errno != EAGAIN;
+		if ( errno == EPIPE )
+		{
+			struct timespec zero = {};
+			sigtimedwait( &sigPipe, nullptr, &zero );
+		}
+		break;
+	}
+
+	pthread_sigmask( SIG_SETMASK, &sigOld, nullptr );
+	return bDone;
+}
+
+static void wlserver_clipboard_write_finish( wlserver_clipboard_write *pWrite )
+{
+	if ( pWrite->pEventSource )
+		wl_event_source_remove( pWrite->pEventSource );
+	close( pWrite->nFd );
+	delete pWrite;
+}
+
+static int wlserver_clipboard_write_handle( int nFd, uint32_t uMask, void *pData )
+{
+	wlserver_clipboard_write *pWrite = (wlserver_clipboard_write *) pData;
+
+	if ( ( uMask & ( WL_EVENT_HANGUP | WL_EVENT_ERROR ) ) || wlserver_clipboard_write_some( pWrite ) )
+		wlserver_clipboard_write_finish( pWrite );
+	return 0;
+}
+
+static void wlserver_clipboard_source_send( struct wlr_data_source *pWlrSource, const char *pszMimeType, int32_t nFd )
+{
+	wlserver_clipboard_source *pSource = static_cast<wlserver_clipboard_source *>( pWlrSource );
+
+	// Non-blocking, so a slow reader can't stall the Wayland thread.
+	fcntl( nFd, F_SETFL, fcntl( nFd, F_GETFL ) | O_NONBLOCK );
+
+	wlserver_clipboard_write *pWrite = new wlserver_clipboard_write;
+	pWrite->nFd = nFd;
+	pWrite->pContents = pSource->pContents;
+
+	// Most pastes fit the pipe in one go, only watch the fd for what is left.
+	if ( !wlserver_clipboard_write_some( pWrite ) )
+		pWrite->pEventSource = wl_event_loop_add_fd( wlserver.event_loop, nFd, WL_EVENT_WRITABLE, wlserver_clipboard_write_handle, pWrite );
+
+	if ( !pWrite->pEventSource )
+		wlserver_clipboard_write_finish( pWrite );
+}
+
+static void wlserver_clipboard_source_destroy( struct wlr_data_source *pWlrSource )
+{
+	delete static_cast<wlserver_clipboard_source *>( pWlrSource );
+}
+
+static const struct wlr_data_source_impl s_ClipboardSourceImpl =
+{
+	.send = wlserver_clipboard_source_send,
+	.destroy = wlserver_clipboard_source_destroy,
+};
+
+struct wlserver_clipboard_read
+{
+	int nFd = -1;
+	struct wl_event_source *pEventSource = nullptr;
+	struct wlr_data_source *pWlrSource = nullptr;
+	std::string sContents;
+};
+
+static wlserver_clipboard_read *s_pClipboardRead = nullptr;
+
+static void wlserver_clipboard_read_finish( wlserver_clipboard_read *pRead, bool bSuccess )
+{
+	if ( pRead->pEventSource )
+		wl_event_source_remove( pRead->pEventSource );
+	close( pRead->nFd );
+
+	if ( s_pClipboardRead == pRead )
+		s_pClipboardRead = nullptr;
+
+	// Only use the text if the source we read it from is still the selection.
+	if ( bSuccess && wlserver.wlr.seat->selection_source == pRead->pWlrSource )
+	{
+		s_sWaylandClipboard = pRead->sContents;
+		gamescope_set_selection_from_wayland( std::make_shared<std::string>( std::move( pRead->sContents ) ) );
+	}
+
+	delete pRead;
+}
+
+void wlserver_set_clipboard( const std::string &sContents )
+{
+	if ( sContents.empty() )
+		return;
+
+	wlserver_lock();
+
+	if ( wlserver.wlr.seat && ( !wlserver.wlr.seat->selection_source || sContents != s_sWaylandClipboard ) )
+	{
+		// Ours supersedes a client copy that is still being read or waiting on steamcompmgr.
+		if ( s_pClipboardRead )
+			wlserver_clipboard_read_finish( s_pClipboardRead, false );
+		gamescope_set_selection_from_wayland( nullptr );
+
+		wlserver_clipboard_source *pSource = new wlserver_clipboard_source;
+		wlr_data_source_init( pSource, &s_ClipboardSourceImpl );
+		pSource->pContents = std::make_shared<const std::string>( sContents );
+
+		for ( const char *pszMimeType : s_pszClipboardTextMimeTypes )
+		{
+			char **ppMimeType = (char **) wl_array_add( &pSource->mime_types, sizeof( char * ) );
+			if ( ppMimeType )
+				*ppMimeType = strdup( pszMimeType );
+		}
+
+		s_sWaylandClipboard = sContents;
+		wlr_seat_set_selection( wlserver.wlr.seat, pSource, wl_display_next_serial( wlserver.display ) );
+	}
+
+	wlserver_unlock();
+}
+
+static int wlserver_clipboard_read_handle( int nFd, uint32_t uMask, void *pData )
+{
+	wlserver_clipboard_read *pRead = (wlserver_clipboard_read *) pData;
+
+	if ( uMask & WL_EVENT_READABLE )
+	{
+		char buf[ 4096 ];
+		ssize_t nRead = read( nFd, buf, sizeof( buf ) );
+		if ( nRead > 0 )
+		{
+			pRead->sContents.append( buf, nRead );
+			if ( pRead->sContents.size() > k_uMaxClipboardSize )
+			{
+				wl_log.errorf( "Clipboard contents from Wayland client are too large, ignoring" );
+				wlserver_clipboard_read_finish( pRead, false );
+			}
+			return 0;
+		}
+
+		if ( nRead < 0 && ( errno == EAGAIN || errno == EINTR ) )
+			return 0;
+
+		wlserver_clipboard_read_finish( pRead, nRead == 0 );
+		return 0;
+	}
+
+	// The client closed its end without anything left to read.
+	wlserver_clipboard_read_finish( pRead, ( uMask & WL_EVENT_HANGUP ) && !( uMask & WL_EVENT_ERROR ) );
+	return 0;
+}
+
+static struct wl_listener s_RequestSetSelectionListener;
+
+static void wlserver_handle_request_set_selection( struct wl_listener *pListener, void *pData )
+{
+	struct wlr_seat_request_set_selection_event *pEvent = (struct wlr_seat_request_set_selection_event *) pData;
+
+	// A newer selection supersedes whatever we were still reading.
+	if ( s_pClipboardRead )
+		wlserver_clipboard_read_finish( s_pClipboardRead, false );
+
+	wlr_seat_set_selection( wlserver.wlr.seat, pEvent->source, pEvent->serial );
+
+	s_sWaylandClipboard.clear();
+
+	if ( !pEvent->source || wlserver.wlr.seat->selection_source != pEvent->source )
+		return;
+
+	// Find the text type we like best among the ones the client offers.
+	const char *pszMimeType = nullptr;
+	char **ppOffered = (char **) pEvent->source->mime_types.data;
+	size_t uOffered = pEvent->source->mime_types.size / sizeof( char * );
+	for ( const char *pszWanted : s_pszClipboardTextMimeTypes )
+	{
+		for ( size_t i = 0; i < uOffered && !pszMimeType; i++ )
+		{
+			if ( ppOffered[ i ] && !strcmp( ppOffered[ i ], pszWanted ) )
+				pszMimeType = ppOffered[ i ];
+		}
+		if ( pszMimeType )
+			break;
+	}
+
+	if ( !pszMimeType )
+		return;
+
+	// Only our read end is non-blocking, the client keeps a blocking write end.
+	int nFds[ 2 ];
+	if ( pipe2( nFds, O_CLOEXEC ) != 0 )
+	{
+		wl_log.errorf_errno( "Failed to create pipe for clipboard" );
+		return;
+	}
+	fcntl( nFds[ 0 ], F_SETFL, fcntl( nFds[ 0 ], F_GETFL ) | O_NONBLOCK );
+
+	wlserver_clipboard_read *pRead = new wlserver_clipboard_read;
+	pRead->nFd = nFds[ 0 ];
+	pRead->pWlrSource = pEvent->source;
+
+	pRead->pEventSource = wl_event_loop_add_fd( wlserver.event_loop, pRead->nFd, WL_EVENT_READABLE, wlserver_clipboard_read_handle, pRead );
+	if ( !pRead->pEventSource )
+	{
+		wl_log.errorf( "Failed to watch clipboard pipe" );
+		close( nFds[ 0 ] );
+		close( nFds[ 1 ] );
+		delete pRead;
+		return;
+	}
+
+	// Closes the write end once it has been sent to the client.
+	wlr_data_source_send( pEvent->source, pszMimeType, nFds[ 1 ] );
+
+	s_pClipboardRead = pRead;
+}
+
 bool wlserver_init( void ) {
 	assert( wlserver.display != nullptr );
 
@@ -2539,6 +2812,9 @@ bool wlserver_init( void ) {
 		wl_display_destroy(wlserver.display);
 		return false;
 	}
+
+	s_RequestSetSelectionListener.notify = wlserver_handle_request_set_selection;
+	wl_signal_add( &wlserver.wlr.seat->events.request_set_selection, &s_RequestSetSelectionListener );
 
 	wl_signal_emit( &wlserver.wlr.multi_backend->events.new_input, kbd );
 
@@ -2735,6 +3011,7 @@ void wlserver_run(void)
 	wl_list_remove( &wlserver.new_pointer_constraint.link );
 	wl_list_remove( &wlserver.new_xdg_toplevel.link );
 	wl_list_remove( &wlserver.new_layer_shell_surface.link );
+	wl_list_remove( &s_RequestSetSelectionListener.link );
 
 #if HAVE_SESSION
 	if ( wlserver.wlr.session )

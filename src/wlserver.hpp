@@ -4,6 +4,7 @@
 
 #include <wayland-server-core.h>
 #include <atomic>
+#include <string>
 #include <vector>
 #include <memory>
 #include <mutex>
@@ -320,6 +321,11 @@ struct wlserver_output_info {
 void wlserver_set_output_info( const wlserver_output_info *info );
 
 gamescope_xwayland_server_t *wlserver_get_xwayland_server( size_t index );
+
+// Offers the given text to Wayland clients as the clipboard.
+// Must be called without the wlserver lock held.
+void wlserver_set_clipboard( const std::string &sContents );
+
 const char *wlserver_get_wl_display_name( void );
 
 void wlserver_x11_surface_info_init( struct wlserver_x11_surface_info *surf, gamescope_xwayland_server_t *server, uint32_t x11_id );

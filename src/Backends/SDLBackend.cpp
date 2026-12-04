@@ -664,8 +664,8 @@ namespace gamescope
 					char *pClipBoard = SDL_GetClipboardText();
 					char *pPrimarySelection = SDL_GetPrimarySelectionText();
 
-					gamescope_set_selection(pClipBoard, GAMESCOPE_SELECTION_CLIPBOARD);
-					gamescope_set_selection(pPrimarySelection, GAMESCOPE_SELECTION_PRIMARY);
+					gamescope_set_selection(pClipBoard ? pClipBoard : "", GAMESCOPE_SELECTION_CLIPBOARD);
+					gamescope_set_selection(pPrimarySelection ? pPrimarySelection : "", GAMESCOPE_SELECTION_PRIMARY);
 
 					SDL_free(pClipBoard);
 					SDL_free(pPrimarySelection);

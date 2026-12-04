@@ -1,6 +1,11 @@
 name: Issue report
 description: File an issue report
 body:
+- type: markdown
+  attributes:
+    value: |
+      Please write this report yourself. AI-generated reports, speculative root-cause analysis, and random AI-proposed fixes cost developers time to sift through, and they will be closed.
+      AI tools may help you build a reproducer or bisect a regression, but the report itself must be your own.
 - type: checkboxes
   attributes:
     label: Is there an existing issue for this?
@@ -15,12 +20,19 @@ body:
     options:
     - label: The issue occurs on upstream gamescope without any modifications
       required: true
+- type: checkboxes
+  attributes:
+    label: Did you write this report yourself?
+    description: Reports made of AI-generated analysis or proposed fixes will be closed.
+    options:
+    - label: I wrote this report myself and reproduced the issue on my own system
+      required: true
 - type: textarea
   attributes:
     label: Current Behavior
     description: A concise description of the issue you're experiencing.
   validations:
-    required: false
+    required: true
 - type: textarea
   attributes:
     label: Steps To Reproduce
@@ -30,7 +42,7 @@ body:
       2. Enter a bot match
       3. Move the cursor around
   validations:
-    required: false
+    required: true
 - type: textarea
   attributes:
     label: Hardware information

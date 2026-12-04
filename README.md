@@ -22,6 +22,11 @@ Dependent first (**Debian/Debian-based**):
 apt install meson ninja-build pkg-config cmake libpipewire-0.3-dev hwdata libx11-dev libwayland-dev libvulkan-dev wayland-protocols libx11-xcb-dev libxdamage-dev libxcomposite-dev libxcursor-dev libxxf86vm-dev libxtst-dev libxres-dev libxmu-dev libxkbcommon-dev libcap-dev libsdl2-dev libavif-dev libpixman-1-dev liblcms2-dev libseat-dev libinput-dev xwayland libxcb-composite0-dev libxcb-ewmh-dev libxcb-icccm4-dev libxcb-res0-dev glslang-tools libluajit-5.1-dev libcatch2-dev
 ```
 
+Dependent first (**openSUSE**):
+```
+zypper install meson ninja pkg-config cmake pipewire-devel hwdata libX11-devel wayland-devel vulkan-devel wayland-protocols-devel libXdamage-devel libXcomposite-devel libXcursor-devel libXxf86vm-devel libXtst-devel libXres-devel libXmu-devel libxkbcommon-devel libcap-devel SDL2-devel libavif-devel libpixman-1-0-devel liblcms2-devel seatd-devel libinput-devel xwayland libxcb-devel xcb-util-wm-devel glslang-devel luajit-devel Catch2-devel
+```
+
 Build with:
 
 ```
