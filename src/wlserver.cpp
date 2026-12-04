@@ -371,6 +371,8 @@ static void wlserver_handle_pointer_motion(struct wl_listener *listener, void *d
 	wlserver_mousemotion(event->unaccel_dx, event->unaccel_dy, event->time_msec);
 }
 
+static bool wlserver_apply_constraint( double *dx, double *dy );
+
 static void wlserver_handle_pointer_motion_absolute(struct wl_listener *listener, void *data)
 {
 	struct wlr_pointer_motion_absolute_event *event = (struct wlr_pointer_motion_absolute_event *) data;
@@ -382,6 +384,19 @@ static void wlserver_handle_pointer_motion_absolute(struct wl_listener *listener
 
 	double tx = ( event->x * g_nOutputWidth  + focusedWindowOffsetX ) * focusedWindowScaleX;
 	double ty = ( event->y * g_nOutputHeight + focusedWindowOffsetY ) * focusedWindowScaleY;
+
+	if ( wlserver.GetCursorConstraint() )
+	{
+		const double x = wlserver.mouse_surface_cursorx;
+		const double y = wlserver.mouse_surface_cursory;
+		double dx = tx - x;
+		double dy = ty - y;
+		if ( !wlserver_apply_constraint( &dx, &dy ) )
+			return;
+
+		tx = x + dx;
+		ty = y + dy;
+	}
 
 	wlserver_mousewarp( tx, ty, event->time_msec, false );
 }
