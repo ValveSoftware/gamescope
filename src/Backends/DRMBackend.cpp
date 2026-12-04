@@ -510,6 +510,7 @@ namespace gamescope
 
 	private:
 		void ParseEDID();
+		void AddConnectorModesAsDynamicRefreshRates();
 
 
 		CDRMBackend *m_pBackend = nullptr;
@@ -2567,14 +2568,42 @@ namespace gamescope
 		}
 	}
 
-	void CDRMConnector::ParseEDID()
+	void CDRMConnector::AddConnectorModesAsDynamicRefreshRates()
 	{
-		if ( !GetProperties().EDID )
+		if ( GetScreenType() != GAMESCOPE_SCREEN_TYPE_INTERNAL && !cv_drm_allow_dynamic_modes_for_external_display )
 			return;
 
-		uint64_t ulBlobId = GetProperties().EDID->GetCurrentValue();
-		if ( !ulBlobId )
+		const drmModeModeInfo *pPreferredMode = find_mode( m_pConnector.get(), 0, 0, 0 );
+		if ( !pPreferredMode )
 			return;
+
+		for (int i = 0; i < m_pConnector->count_modes; i++)
+		{
+			const drmModeModeInfo *pMode = &m_pConnector->modes[i];
+
+			if ( pMode->hdisplay != pPreferredMode->hdisplay || pMode->vdisplay != pPreferredMode->vdisplay )
+				continue;
+
+			if ( !Algorithm::Contains( m_Mutable.ValidDynamicRefreshRates, pMode->vrefresh ) )
+			{
+				m_Mutable.ValidDynamicRefreshRates.push_back( pMode->vrefresh );
+			}
+		}
+
+		std::sort( m_Mutable.ValidDynamicRefreshRates.begin(), m_Mutable.ValidDynamicRefreshRates.end() );
+	}
+
+	void CDRMConnector::ParseEDID()
+	{
+		m_Mutable.ValidDynamicRefreshRates.clear();
+		m_Mutable.fnDynamicModeGenerator = nullptr;
+
+		uint64_t ulBlobId = GetProperties().EDID ? GetProperties().EDID->GetCurrentValue() : 0;
+		if ( !ulBlobId )
+		{
+			AddConnectorModesAsDynamicRefreshRates();
+			return;
+		}
 
 		drmModePropertyBlobRes *pBlob = drmModeGetPropertyBlob( g_DRM.fd, ulBlobId );
 		if ( !pBlob )
@@ -2630,8 +2659,6 @@ namespace gamescope
 		bool bHasKnownHDRInfo = false;
 		sol::optional<float> ofScriptMaxCLL, ofScriptMaxFALL, ofScriptMinCLL;
 
-		m_Mutable.ValidDynamicRefreshRates.clear();
-		m_Mutable.fnDynamicModeGenerator = nullptr;
 		{
 			CScriptScopedLock script;
 
@@ -2737,30 +2764,7 @@ namespace gamescope
 			else
 			{
 				// Unknown display, see if there are any other refresh rates in the EDID we can get.
-				if ( GetScreenType() == GAMESCOPE_SCREEN_TYPE_INTERNAL || cv_drm_allow_dynamic_modes_for_external_display )
-				{
-					const drmModeModeInfo *pPreferredMode = find_mode( m_pConnector.get(), 0, 0, 0 );
-
-					if ( pPreferredMode )
-					{
-						// See if the EDID has any modes for us.
-						for (int i = 0; i < m_pConnector->count_modes; i++)
-						{
-							const drmModeModeInfo *pMode = &m_pConnector->modes[i];
-
-							if ( pMode->hdisplay != pPreferredMode->hdisplay || pMode->vdisplay != pPreferredMode->vdisplay )
-								continue;
-
-							
-							if ( !Algorithm::Contains( m_Mutable.ValidDynamicRefreshRates, pMode->vrefresh ) )
-							{
-								m_Mutable.ValidDynamicRefreshRates.push_back( pMode->vrefresh );
-							}
-						}
-
-						std::sort( m_Mutable.ValidDynamicRefreshRates.begin(), m_Mutable.ValidDynamicRefreshRates.end() );
-					}
-				}
+				AddConnectorModesAsDynamicRefreshRates();
 			}
 		}
 
