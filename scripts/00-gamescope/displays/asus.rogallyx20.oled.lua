@@ -20,10 +20,6 @@ gamescope.config.known_displays.rogallyx20_oled = {
         content_driven = true,
         -- The panel ignores hardware backlight control while in PQ mode.
         software_backlight = true,
-        -- From the EDID's DisplayID 2 HDR block, which libdisplay-info before 0.4.0 cannot find.
-        max_content_light_level = 1405,
-        max_frame_average_luminance = 800,
-        min_content_light_level = 0,
     },
     dynamic_refresh_rates = rogallyx20_oled_refresh_rates,
     dynamic_modegen = function(base_mode, refresh)

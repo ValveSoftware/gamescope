@@ -1010,19 +1010,24 @@ static mode_blocklist_entry g_badModes[] =
 	{ 4096, 2160, 0 },
 };
 
+static bool is_bad_mode( const drmModeModeInfo *mode )
+{
+	for (const auto& badMode : g_badModes) {
+		if ((badMode.width   == 0 || mode->hdisplay == badMode.width)
+		 && (badMode.height  == 0 || mode->vdisplay == badMode.height)
+		 && (badMode.refresh == 0 || mode->vrefresh == badMode.refresh))
+			return true;
+	}
+
+	return false;
+}
+
 static const drmModeModeInfo *find_mode( const drmModeConnector *connector, int hdisplay, int vdisplay, uint32_t vrefresh )
 {
 	for (int i = 0; i < connector->count_modes; i++) {
 		const drmModeModeInfo *mode = &connector->modes[i];
 
-		bool bad = false;
-		for (const auto& badMode : g_badModes) {
-			bad |= (badMode.width   == 0 || mode->hdisplay == badMode.width)
-				&& (badMode.height  == 0 || mode->vdisplay == badMode.height)
-				&& (badMode.refresh == 0 || mode->vrefresh == badMode.refresh);
-		}
-
-		if (bad)
+		if (is_bad_mode(mode))
 			continue;
 
 		if (hdisplay != 0 && hdisplay != mode->hdisplay)
@@ -2482,6 +2487,9 @@ namespace gamescope
 		for ( int i = 0; i < m_pConnector->count_modes; i++ )
 		{
 			drmModeModeInfo *pMode = &m_pConnector->modes[i];
+			if ( is_bad_mode( pMode ) )
+				continue;
+
 			m_Mutable.BackendModes.emplace_back( BackendMode
 			{
 				.uWidth   = pMode->hdisplay,

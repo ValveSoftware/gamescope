@@ -193,6 +193,8 @@ extern std::atomic<std::shared_ptr<std::string>> focusWindow_engine;
 
 void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_server);
 void gamescope_set_selection(std::string contents, GamescopeSelection eSelection);
+// Text a Wayland client copied, for the steamcompmgr thread to apply. Null drops one not applied yet.
+void gamescope_set_selection_from_wayland(std::shared_ptr<std::string> contents);
 void gamescope_set_reshade_effect(std::string effect_path);
 void gamescope_clear_reshade_effect();
 
