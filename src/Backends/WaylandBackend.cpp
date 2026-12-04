@@ -3422,7 +3422,7 @@ namespace gamescope
 
     // Touch
 
-    static std::pair<double, double> TouchToOutput( const WaylandPlaneState &state, wl_fixed_t fX, wl_fixed_t fY )
+    static glm::dvec2 TouchToOutput( const WaylandPlaneState &state, wl_fixed_t fX, wl_fixed_t fY )
     {
         double flX = ( wl_fixed_to_double( fX ) * state.uFractionalScale / 120.0 + state.nDestX ) / g_nOutputWidth;
         double flY = ( wl_fixed_to_double( fY ) * state.uFractionalScale / 120.0 + state.nDestY ) / g_nOutputHeight;
@@ -3443,10 +3443,10 @@ namespace gamescope
             return;
 
         m_TouchPlaneStates[ nId ] = *oState;
-        auto [ flX, flY ] = TouchToOutput( *oState, fX, fY );
+        glm::dvec2 vecPos = TouchToOutput( *oState, fX, fY );
 
         wlserver_lock();
-        wlserver_touchdown( flX, flY, nId, ++m_uFakeTimestamp );
+        wlserver_touchdown( vecPos.x, vecPos.y, nId, ++m_uFakeTimestamp );
         wlserver_unlock();
     }
     void CWaylandInputThread::Wayland_Touch_Up( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, int32_t nId )
@@ -3465,10 +3465,10 @@ namespace gamescope
         if ( iter == m_TouchPlaneStates.end() )
             return;
 
-        auto [ flX, flY ] = TouchToOutput( iter->second, fX, fY );
+        glm::dvec2 vecPos = TouchToOutput( iter->second, fX, fY );
 
         wlserver_lock();
-        wlserver_touchmotion( flX, flY, nId, ++m_uFakeTimestamp );
+        wlserver_touchmotion( vecPos.x, vecPos.y, nId, ++m_uFakeTimestamp );
         wlserver_unlock();
     }
     void CWaylandInputThread::Wayland_Touch_Frame( wl_touch *pTouch )
