@@ -2310,6 +2310,7 @@ static std::unique_ptr<gamescope::GamescopeInputServer> g_InputServer;
 
 static void wlserver_update_keymap();
 static void wlserver_update_keyboard_repeat();
+static thread_local bool s_bUpdatingHostKeyboardRepeat = false;
 
 gamescope::ConVar<int> cv_keyboard_repeat_rate( "keyboard_repeat_rate", 25,
 	"Keyboard repeat rate (repeats per second)",
@@ -2321,7 +2322,7 @@ gamescope::ConVar<int> cv_keyboard_repeat_delay( "keyboard_repeat_delay", 600,
 
 static void wlserver_update_keyboard_repeat()
 {
-	if ( !wlserver.keyboard_group )
+	if ( s_bUpdatingHostKeyboardRepeat || !wlserver.keyboard_group )
 		return;
 
 	int rate = std::clamp( (int)cv_keyboard_repeat_rate, 0, 1000 );
@@ -2412,11 +2413,19 @@ void wlserver_set_keyboard_repeat_info( int32_t nRate, int32_t nDelay )
 {
 	assert( wlserver_is_lock_held() );
 
-	if ( nRate >= 0 && !g_bCustomRepeatRateSet && (int)cv_keyboard_repeat_rate != nRate )
-		cv_keyboard_repeat_rate = nRate;
+	const bool bRateChanged = nRate >= 0 && !g_bCustomRepeatRateSet && (int)cv_keyboard_repeat_rate != nRate;
+	const bool bDelayChanged = nDelay >= 0 && !g_bCustomRepeatDelaySet && (int)cv_keyboard_repeat_delay != nDelay;
+	if ( !bRateChanged && !bDelayChanged )
+		return;
 
-	if ( nDelay >= 0 && !g_bCustomRepeatDelaySet && (int)cv_keyboard_repeat_delay != nDelay )
+	s_bUpdatingHostKeyboardRepeat = true;
+	if ( bRateChanged )
+		cv_keyboard_repeat_rate = nRate;
+	if ( bDelayChanged )
 		cv_keyboard_repeat_delay = nDelay;
+	s_bUpdatingHostKeyboardRepeat = false;
+
+	wlserver_update_keyboard_repeat();
 }
 
 bool wlserver_init( void ) {
