@@ -3225,13 +3225,7 @@ namespace gamescope
     }
     void CWaylandInputThread::Wayland_Pointer_Axis_Stop( wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis )
     {
-        // Ignore any pointer events for which the `enter` event surface didn't pass `IsGamescopeToplevel` (libdecor frame)
-        if ( !m_bMouseEntered )
-            return;
-
-        assert( uAxis == WL_POINTER_AXIS_VERTICAL_SCROLL || uAxis == WL_POINTER_AXIS_HORIZONTAL_SCROLL );
-
-        m_flScrollContinuous[ !uAxis ] = 0.0;
+        // A stop can share a frame with the final delta, which the frame handler dispatches and clears.
     }
     void CWaylandInputThread::Wayland_Pointer_Axis_Discrete( wl_pointer *pPointer, uint32_t uAxis, int32_t nDiscrete )
     {
