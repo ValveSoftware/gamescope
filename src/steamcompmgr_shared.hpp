@@ -63,6 +63,10 @@ struct wlserver_xdg_surface_info
 	std::atomic<uint32_t> uLayerInputFocusMode = { 0 };
 	std::atomic<int32_t> nLayerX = { 0 };
 	std::atomic<int32_t> nLayerY = { 0 };
+	std::atomic<int32_t> nSurfaceWidth = { 0 };
+	std::atomic<int32_t> nSurfaceHeight = { 0 };
+	std::atomic<int32_t> nBufferWidth = { 0 };
+	std::atomic<int32_t> nBufferHeight = { 0 };
 
 	struct wl_list link;
 
@@ -106,7 +110,6 @@ struct steamcompmgr_xdg_win_t
 	uint32_t id;
 
 	struct wlserver_xdg_surface_info surface;
-	struct wlr_box geometry;
 };
 
 struct Rect
@@ -232,7 +235,8 @@ struct steamcompmgr_win_t {
 		if (type == steamcompmgr_win_type_t::XWAYLAND)
 			return Rect{ xwayland().a.x, xwayland().a.y, xwayland().a.width, xwayland().a.height };
 		else if (type == steamcompmgr_win_type_t::XDG)
-			return Rect{ xdg().geometry.x, xdg().geometry.y, xdg().geometry.width, xdg().geometry.height };
+			// Pointer coordinates are surface-local, so report the surface size, not the buffer's.
+			return Rect{ 0, 0, xdg().surface.nSurfaceWidth, xdg().surface.nSurfaceHeight };
 		else
 			return Rect{};
 	}

@@ -2416,6 +2416,17 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	int32_t sourceWidth = window->GetGeometry().nWidth;
 	int32_t sourceHeight = window->GetGeometry().nHeight;
 
+	// Compositing scales a native window by its buffer, so do the same from surface-local coordinates.
+	if ( window->type == steamcompmgr_win_type_t::XDG && sourceWidth > 0 && sourceHeight > 0 )
+	{
+		const int32_t nBufferWidth = window->xdg().surface.nBufferWidth;
+		const int32_t nBufferHeight = window->xdg().surface.nBufferHeight;
+		winX = winX * nBufferWidth / sourceWidth;
+		winY = winY * nBufferHeight / sourceHeight;
+		sourceWidth = nBufferWidth;
+		sourceHeight = nBufferHeight;
+	}
+
 	if ( fit )
 	{
 		// If we have an override window, try to fit it in as long as it won't make our scale go below 1.0.
