@@ -90,6 +90,7 @@ struct steamcompmgr_xwayland_win_t
 	unsigned long	damage_sequence;
 
 	Window transientFor;
+	bool bEmptyInput;
 
 	struct wlserver_x11_surface_info surface;
 
