@@ -9193,6 +9193,29 @@ handle_xfixes_selection_notify( xwayland_ctx_t *ctx, XFixesSelectionNotifyEvent 
 	XFlush(ctx->dpy);
 }
 
+// Lets wlserver follow pointer warps by X clients, see wlserver_xwayland_pointer_moved().
+static void handle_xinput_event( xwayland_ctx_t *ctx, XGenericEventCookie *cookie )
+{
+	if ( !XGetEventData( ctx->dpy, cookie ) )
+		return;
+
+	const XIDeviceEvent *pEvent = (const XIDeviceEvent *) cookie->data;
+	steamcompmgr_win_t *w = ctx->focus.inputFocusWindow;
+
+	// Each motion arrives once from the slave device and possibly again from the master: use the slave's.
+	if ( cookie->evtype == XI_Motion && pEvent->deviceid == pEvent->sourceid &&
+	     w && w->type == steamcompmgr_win_type_t::XWAYLAND )
+	{
+		const Rect geometry = w->GetGeometry();
+
+		wlserver_lock();
+		wlserver_xwayland_pointer_moved( w->main_surface(), pEvent->root_x - geometry.nX, pEvent->root_y - geometry.nY );
+		wlserver_unlock();
+	}
+
+	XFreeEventData( ctx->dpy, cookie );
+}
+
 void xwayland_ctx_t::Dispatch()
 {
 	xwayland_ctx_t *ctx = this;
@@ -9352,6 +9375,10 @@ void xwayland_ctx_t::Dispatch()
 				else if (ev.type == ctx->xfixes_event + XFixesSelectionNotify)
 				{
 					handle_xfixes_selection_notify(ctx, (XFixesSelectionNotifyEvent *) &ev);
+				}
+				else if (ev.type == GenericEvent && ev.xcookie.extension == ctx->xinput_opcode)
+				{
+					handle_xinput_event(ctx, &ev.xcookie);
 				}
 				break;
 		}
@@ -9699,6 +9726,16 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 				  PropertyChangeMask);
 	XShapeSelectInput(ctx->dpy, ctx->root, ShapeNotifyMask);
 	XFixesSelectCursorInput(ctx->dpy, ctx->root, XFixesDisplayCursorNotifyMask);
+
+	// Watch the X pointer for client warps. Slave devices: master device events stop at the first
+	// window with any listener (the client's own), slave device events reach the root.
+	// Only XI_Motion, no button events: a button press delivered to us would grab the device.
+	{
+		unsigned char xiMaskBits[ XIMaskLen( XI_LASTEVENT ) ] = {};
+		XISetMask( xiMaskBits, XI_Motion );
+		XIEventMask xiMask = { .deviceid = XIAllDevices, .mask_len = sizeof( xiMaskBits ), .mask = xiMaskBits };
+		XISelectEvents( ctx->dpy, ctx->root, &xiMask, 1 );
+	}
 	XFixesSelectSelectionInput(ctx->dpy, ctx->root, ctx->atoms.clipboard, XFixesSetSelectionOwnerNotifyMask);
 	XFixesSelectSelectionInput(ctx->dpy, ctx->root, ctx->atoms.primarySelection, XFixesSetSelectionOwnerNotifyMask);
 	XQueryTree(ctx->dpy, ctx->root, &root_return, &parent_return, &children, &nchildren);
