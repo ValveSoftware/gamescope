@@ -5318,6 +5318,30 @@ DumpFocusInfo()
 	}
 }
 
+static std::vector<steamcompmgr_win_t *>
+layer_overlays_top_down( global_focus_t *pFocus )
+{
+	std::vector<steamcompmgr_win_t *> overlays;
+	if ( !gamescope::VirtualConnectorIsSingleOutput() )
+		return overlays;
+
+	auto add = [&]( steamcompmgr_win_t *w )
+	{
+		if ( win_is_layer_overlay( w ) && w->xdg().surface.mapped && w->opacity )
+			overlays.push_back( w );
+	};
+	for ( auto iter = pFocus->extraExternalOverlayWindows.rbegin(); iter != pFocus->extraExternalOverlayWindows.rend(); ++iter )
+		add( *iter );
+	add( pFocus->externalOverlayWindow );
+	return overlays;
+}
+
+static bool
+steam_overlay_has_input( const global_focus_t *pFocus )
+{
+	return pFocus->overlayWindow && pFocus->inputFocusWindow == pFocus->overlayWindow;
+}
+
 static void
 determine_and_apply_focus( global_focus_t *pFocus )
 {
@@ -5551,6 +5575,23 @@ determine_and_apply_focus( global_focus_t *pFocus )
 			: pFocus->focusWindow;
 	}
 
+	if ( pFocus == GetCurrentMouseFocus() && !steam_overlay_has_input( pFocus ) )
+	{
+		wlserver_lock();
+		struct wlr_surface *pClicked = wlserver.clicked_overlay;
+		std::vector<steamcompmgr_win_t *> overlays = layer_overlays_top_down( pFocus );
+		auto iter = std::find_if( overlays.begin(), overlays.end(),
+			[]( steamcompmgr_win_t *w ) { return w->xdg().surface.uLayerInputFocusMode == 1; } );
+		if ( iter == overlays.end() && pClicked )
+		{
+			iter = std::find_if( overlays.begin(), overlays.end(),
+				[pClicked]( steamcompmgr_win_t *w ) { return w->xdg().surface.uLayerInputFocusMode == 2 && w->main_surface() == pClicked; } );
+		}
+		if ( iter != overlays.end() )
+			pFocus->keyboardFocusWindow = *iter;
+		wlserver_unlock();
+	}
+
 	// TODO(strategy): multi-seat on Wayland side
 	if ( pFocus == GetCurrentFocus() )
 	{
@@ -5560,19 +5601,19 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		if (pFocus->keyboardFocusWindow != previousLocalFocus.keyboardFocusWindow ||
 			pFocus->ulVirtualFocusKey   != s_ulPreviousGlobalFocusKey )
 		{
-			if ( win_surface(pFocus->inputFocusWindow)    != nullptr ||
-				 win_surface(pFocus->keyboardFocusWindow) != nullptr )
+			wlserver_lock();
+
+			if ( win_surface(pFocus->keyboardFocusWindow) != nullptr )
 			{
-				wlserver_lock();
-
-				if ( win_surface(pFocus->keyboardFocusWindow) != nullptr )
-				{
-					wlserver_keyboardfocus( pFocus->keyboardFocusWindow->main_surface() );
-					focus_log.debugf( "Setting keyboard focus to: %s (%x)", pFocus->keyboardFocusWindow->debug_name(), pFocus->keyboardFocusWindow->id() );
-				}
-
-				wlserver_unlock();
+				wlserver_keyboardfocus( pFocus->keyboardFocusWindow->main_surface() );
+				focus_log.debugf( "Setting keyboard focus to: %s (%x)", pFocus->keyboardFocusWindow->debug_name(), pFocus->keyboardFocusWindow->id() );
 			}
+			else
+			{
+				wlserver_release_layer_keyboard_focus();
+			}
+
+			wlserver_unlock();
 		}
 
 		s_ulPreviousGlobalFocusKey = pFocus->ulVirtualFocusKey;
@@ -5581,6 +5622,21 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	if ( pFocus == GetCurrentMouseFocus() )
 	{
 		static gamescope::VirtualConnectorKey_t s_ulPreviousGlobalFocusKey;
+
+		// Surface destruction clears these pointers on the Wayland thread.
+		wlserver_lock();
+		// The Steam overlay paints above layer overlays.
+		std::vector<struct wlr_surface *> pointerOverlays;
+		if ( !steam_overlay_has_input( pFocus ) )
+		{
+			for ( steamcompmgr_win_t *w : layer_overlays_top_down( pFocus ) )
+			{
+				if ( w->main_surface() )
+					pointerOverlays.push_back( w->main_surface() );
+			}
+		}
+		wlserver_set_pointer_overlays( std::move( pointerOverlays ) );
+		wlserver_unlock();
 
 		// Tell wlserver about our keyboard/mouse focus.
 		if ( pFocus->inputFocusWindow   != previousLocalFocus.inputFocusWindow ||
@@ -5695,6 +5751,11 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	const char *focused_keyboard_display = root_ctx->xwayland_server->get_nested_display_name();
 	const char *focused_mouse_display = root_ctx->xwayland_server->get_nested_display_name();
 
+	// Steam should keep seeing the app beneath an overlay with the keyboard.
+	steamcompmgr_win_t *pKeyboardWindowForSteam = pFocus->keyboardFocusWindow;
+	if ( win_is_layer_overlay( pKeyboardWindowForSteam ) )
+		pKeyboardWindowForSteam = pFocus->overrideWindow ? pFocus->overrideWindow : pFocus->focusWindow;
+
 	if ( pFocus->focusWindow )
 	{
 		focusedWindow = (unsigned long)pFocus->focusWindow->id();
@@ -5713,9 +5774,9 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		focused_mouse_display = get_win_display_name(pFocus->inputFocusWindow);
 	}
 
-	if ( pFocus->keyboardFocusWindow )
+	if ( pKeyboardWindowForSteam )
 	{
-		focused_keyboard_display = get_win_display_name(pFocus->keyboardFocusWindow);
+		focused_keyboard_display = get_win_display_name( pKeyboardWindowForSteam );
 	}
 
 	if ( pFocus == GetCurrentFocus() )

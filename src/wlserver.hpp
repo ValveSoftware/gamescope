@@ -151,6 +151,9 @@ struct wlserver_t {
 	struct wlr_surface *mouse_focus_surface;
 	struct wlr_surface *kb_focus_surface;
 	std::unordered_map<struct wlr_surface *, std::pair<int, int>> current_dropdown_surfaces;
+	// Topmost first so the first hit wins.
+	std::vector<struct wlr_surface *> pointer_overlays;
+	struct wlr_surface *clicked_overlay = nullptr;
 	double mouse_surface_cursorx = 0.0f;
 	double mouse_surface_cursory = 0.0f;
 	bool mouse_constraint_requires_warp = false;
@@ -185,6 +188,7 @@ struct wlserver_t {
 	
 	bool button_held[ WLSERVER_BUTTON_COUNT ];
 	std::set <uint32_t> touch_down_ids;
+	std::set <uint32_t> touch_overlay_ids;
 
 	// Moves a client made to the surface under the pointer during the current
 	// press, taken back out of the pointer position so its root position holds.
@@ -283,6 +287,7 @@ void wlserver_unlock(bool flush = true);
 bool wlserver_is_lock_held(void);
 
 void wlserver_keyboardfocus( struct wlr_surface *surface, bool bConstrain = true );
+void wlserver_release_layer_keyboard_focus();
 void wlserver_key( uint32_t key, bool press, uint32_t time );
 void wlserver_keyboard_modifiers( uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group );
 void wlserver_keyboard_release_modifiers();
@@ -291,6 +296,7 @@ void wlserver_set_keyboard_layout( const char *pszLayout );
 void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x = 0, int y = 0 );
 void wlserver_clear_dropdowns();
 void wlserver_notify_dropdown( struct wlr_surface *wlrsurface, int nX, int nY );
+void wlserver_set_pointer_overlays( std::vector<struct wlr_surface *> overlays );
 std::pair<int, int> wlserver_get_layer_space();
 void wlserver_layer_overlay_fit( int nOutputWidth, int nOutputHeight, float &flRatio, float &flOffsetX, float &flOffsetY );
 void wlserver_mousemotion( double x, double y, uint32_t time );
