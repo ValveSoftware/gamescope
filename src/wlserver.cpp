@@ -239,6 +239,11 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 
 	if ( wlserver_xdg_surface_info )
 	{
+		wlserver_xdg_surface_info->nSurfaceWidth = wlr_surface->current.width;
+		wlserver_xdg_surface_info->nSurfaceHeight = wlr_surface->current.height;
+		wlserver_xdg_surface_info->nBufferWidth = wlr_surface->current.buffer_width;
+		wlserver_xdg_surface_info->nBufferHeight = wlr_surface->current.buffer_height;
+
 		if ( struct wlr_layer_surface_v1 *pLayerSurface = wlserver_xdg_surface_info->layer_surface )
 		{
 			auto [nSpaceWidth, nSpaceHeight] = wlserver_get_layer_space();
