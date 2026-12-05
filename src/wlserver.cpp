@@ -136,6 +136,7 @@ std::vector<ResListEntry_t>& gamescope_xwayland_server_t::retrieve_commits()
 }
 
 gamescope::ConVar<bool> cv_drm_debug_syncobj_force_wait_on_commit( "drm_debug_syncobj_force_wait_on_commit", false, "Force a wait on DRM sync objects before committing buffers" );
+gamescope::ConVar<bool> cv_xwayland_follow_client_warps( "xwayland_follow_client_warps", true, "Move the cursor to where an X client warped the pointer while it is confined and the cursor is visible (eg. Wine's SetCursorPos)." );
 
 // The resource owns its route independently of the surface lifetime.
 static std::unordered_map<wl_resource *, std::shared_ptr<gamescope::PresentTimingRoute>> s_PresentTimingRoutes;
@@ -3369,6 +3370,87 @@ static void wlserver_update_pointer_focus( struct wlr_surface *surface, double s
 	wlr_seat_pointer_notify_enter( wlserver.wlr.seat, surface, sx, sy );
 }
 
+// Xwayland only tells us about pointer warps by X clients while the pointer is locked
+// (as a cursor hint). With a visible cursor and a confined pointer, eg. a game under Wine that
+// draws its own cursor and calls SetCursorPos every frame, Xwayland moves its pointer but we
+// never hear about it: our cursor keeps its own position and our next motion event undoes the
+// warp, so the client sees the pointer alternate between two places.
+//
+// The XWM watches the X pointer (XI_Motion) and calls wlserver_xwayland_pointer_moved().
+// To tell warps apart from our own motion that Xwayland reports back late, every position we
+// send gets a sequence number. Xwayland reports positions in the order it receives them, so
+// once it reported position N, positions sent before N can't arrive any more: seeing one of
+// them, or any position we never sent, means a client warped the pointer.
+struct PointerSentPos_t
+{
+	double x, y;
+	uint64_t ulTime;
+	uint64_t ulSeq;
+};
+static PointerSentPos_t s_PointerSent[128];
+static uint64_t s_ulPointerSentSeq = 0;
+static uint64_t s_ulPointerReportedSeq = 0;
+
+// x/y: where the pointer was sent to, relative to the mouse focus surface (after the drag anchor).
+static void wlserver_note_pointer_sent( double x, double y )
+{
+	const uint64_t ulSeq = ++s_ulPointerSentSeq;
+	s_PointerSent[ ulSeq % std::size( s_PointerSent ) ] = PointerSentPos_t{ x, y, get_time_in_nanos(), ulSeq };
+}
+
+bool wlserver_xwayland_pointer_moved( struct wlr_surface *pSurface, double x, double y )
+{
+	assert( wlserver_is_lock_held() );
+
+	if ( !cv_xwayland_follow_client_warps )
+		return false;
+
+	if ( !pSurface || pSurface != wlserver.mouse_focus_surface ||
+	     wlserver.wlr.seat->pointer_state.focused_surface != pSurface )
+		return false;
+
+	// A locked pointer already gets warps through the cursor hint.
+	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint || pConstraint->type != WLR_POINTER_CONSTRAINT_V1_CONFINED )
+		return false;
+
+	// While a drag anchor is active we send (cursor - anchor offset), and that's what Xwayland reports.
+	const bool bAnchor = wlserver.drag_anchor.surface == pSurface;
+	const double flAnchorX = bAnchor ? wlserver.drag_anchor.dx : 0.0;
+	const double flAnchorY = bAnchor ? wlserver.drag_anchor.dy : 0.0;
+
+	if ( fabs( x - ( wlserver.mouse_surface_cursorx - flAnchorX ) ) <= 1.0 &&
+	     fabs( y - ( wlserver.mouse_surface_cursory - flAnchorY ) ) <= 1.0 )
+		return false;
+
+	// The oldest unreported position we sent that matches is the one being reported.
+	const uint64_t ulNow = get_time_in_nanos();
+	uint64_t ulMatchSeq = 0;
+	for ( const PointerSentPos_t &sent : s_PointerSent )
+	{
+		if ( sent.ulSeq <= s_ulPointerReportedSeq || sent.ulTime + 300'000'000 < ulNow )
+			continue;
+		if ( fabs( x - sent.x ) <= 1.0 && fabs( y - sent.y ) <= 1.0 && ( !ulMatchSeq || sent.ulSeq < ulMatchSeq ) )
+			ulMatchSeq = sent.ulSeq;
+	}
+	if ( ulMatchSeq )
+	{
+		s_ulPointerReportedSeq = ulMatchSeq;
+		return false;
+	}
+
+	// A client warp. Xwayland's pointer is already there, so only update the seat, without motion.
+	// Neither recorded as sent nor acknowledging anything: positions sent before we saw the warp
+	// may still be reported after it, and a client may warp to the same spot again.
+	wlserver.mouse_surface_cursorx = x + flAnchorX;
+	wlserver.mouse_surface_cursory = y + flAnchorY;
+	wlserver_clampcursor();
+	wlr_seat_pointer_warp( wlserver.wlr.seat,
+		wlserver.mouse_surface_cursorx - flAnchorX, wlserver.mouse_surface_cursory - flAnchorY );
+	wlserver_oncursorevent();
+	return true;
+}
+
 void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y /* = 0 */ )
 {
 	assert( wlserver_is_lock_held() );
@@ -3398,6 +3480,9 @@ void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y
 	double sx = wlserver.mouse_surface_cursorx;
 	double sy = wlserver.mouse_surface_cursory;
 	struct wlr_surface *focus = wlserver_pointer_surface_at( wlrsurface, sx, sy, &sx, &sy );
+	// Only an enter sends a position, see wlserver_update_pointer_focus().
+	if ( focus && wlserver.wlr.seat->pointer_state.focused_surface != focus )
+		wlserver_note_pointer_sent( wlserver.mouse_surface_cursorx, wlserver.mouse_surface_cursory );
 
 	wlserver_oncursorevent();
 	wlserver_update_pointer_focus( focus, sx, sy );
@@ -3652,6 +3737,7 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
 	double sx = wlserver.mouse_surface_cursorx;
 	double sy = wlserver.mouse_surface_cursory;
 	wlserver_drag_anchor_apply( sx, sy );
+	wlserver_note_pointer_sent( sx, sy );
 
 	struct wlr_surface *focus = wlserver_pointer_surface_at( wlserver.mouse_focus_surface, sx, sy, &sx, &sy );
 	wlserver_update_pointer_focus( focus, sx, sy );
@@ -3678,6 +3764,7 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
 	double sx = wlserver.mouse_surface_cursorx;
 	double sy = wlserver.mouse_surface_cursory;
 	wlserver_drag_anchor_apply( sx, sy );
+	wlserver_note_pointer_sent( sx, sy );
 
 	struct wlr_surface *focus = wlserver_pointer_surface_at( wlserver.mouse_focus_surface, sx, sy, &sx, &sy );
 	wlserver_update_pointer_focus( focus, sx, sy );
