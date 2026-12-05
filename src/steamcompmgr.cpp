@@ -2214,15 +2214,42 @@ bool MouseCursor::getTexture()
 	if ( pNestedFocus && pNestedFocus->ulNestedCursorSerial != m_ulImageSerial )
 		m_dirty = true;
 
+	uint64_t ulClientCursorSerial = wlserver_client_cursor_serial();
+	ClientCursorImage_t clientImage;
+	if ( ulClientCursorSerial != m_ulClientCursorSerial )
+	{
+		m_ulClientCursorSerial = ulClientCursorSerial;
+		m_dirty = true;
+	}
+	if ( m_dirty && ulClientCursorSerial )
+		clientImage = wlserver_client_cursor_image();
+
 	if (!m_dirty) {
 		return !m_imageEmpty;
 	}
 
-	auto *image = XFixesGetCursorImage(m_ctx->dpy);
+	XFixesCursorImage clientXImage{};
+	std::vector<unsigned long> clientXPixels;
+	XFixesCursorImage *image = nullptr;
+	if ( ulClientCursorSerial )
+	{
+		clientXPixels.assign( clientImage.pixels.begin(), clientImage.pixels.end() );
+		clientXImage.width = clientImage.nWidth;
+		clientXImage.height = clientImage.nHeight;
+		clientXImage.xhot = clientImage.nHotspotX;
+		clientXImage.yhot = clientImage.nHotspotY;
+		clientXImage.pixels = clientXPixels.data();
+		image = &clientXImage;
+	}
+	else
+	{
+		image = XFixesGetCursorImage(m_ctx->dpy);
+	}
 
 	if (!image) {
 		return false;
 	}
+	auto freeImage = [&]() { if ( image != &clientXImage ) XFree( image ); };
 
 	// Unique across Xwaylands, so a focus can tell whose read it last sent.
 	static uint64_t s_ulCursorImageSerial = 0;
@@ -2249,7 +2276,8 @@ bool MouseCursor::getTexture()
 	// Assume the cursor is fully translucent unless proven otherwise.
 	bool bNoCursor = true;
 
-	std::vector<uint32_t> cursorBuffer;
+	// Even an empty client image needs storage for the full-surface scan.
+	std::vector<uint32_t> cursorBuffer( surfaceWidth * surfaceHeight );
 
 	int nContentWidth = image->width;
 	int nContentHeight = image->height;
@@ -2271,7 +2299,6 @@ bool MouseCursor::getTexture()
 									 (unsigned char *)resizeBuffer.data(), nDesiredWidth, nDesiredHeight, 0,
 									 4, 3, STBIR_FLAG_ALPHA_PREMULTIPLIED );
 
-			cursorBuffer = std::vector<uint32_t>(surfaceWidth * surfaceHeight);
 			for (int i = 0; i < nDesiredHeight; i++)
 			{
 				for (int j = 0; j < nDesiredWidth; j++)
@@ -2288,7 +2315,6 @@ bool MouseCursor::getTexture()
 		}
 		else
 		{
-			cursorBuffer = std::vector<uint32_t>(surfaceWidth * surfaceHeight);
 			for (int i = 0; i < image->height; i++)
 			{
 				for (int j = 0; j < image->width; j++)
@@ -2325,6 +2351,7 @@ bool MouseCursor::getTexture()
 	if (m_imageEmpty) {
 		if ( pNestedFocus )
 			pMouseConnector->GetNestedHints()->SetCursorImage( nullptr );
+		freeImage();
 		return false;
 	}
 
@@ -2353,7 +2380,7 @@ bool MouseCursor::getTexture()
 	}
 
 	assert(m_texture);
-	XFree(image);
+	freeImage();
 
 	return true;
 }
