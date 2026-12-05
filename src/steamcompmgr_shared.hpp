@@ -56,8 +56,12 @@ struct wlserver_xdg_surface_info
 	struct wlr_xdg_surface *xdg_surface = nullptr;
 	struct wlr_layer_surface_v1 *layer_surface = nullptr;
 	steamcompmgr_win_t *win = nullptr;
+	uint32_t uLayerConfiguredWidth = 0;
+	uint32_t uLayerConfiguredHeight = 0;
 
 	std::atomic<bool> mapped = { false };
+	std::atomic<int32_t> nLayerX = { 0 };
+	std::atomic<int32_t> nLayerY = { 0 };
 
 	struct wl_list link;
 
