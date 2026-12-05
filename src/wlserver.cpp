@@ -394,6 +394,36 @@ static void wlserver_handle_pointer_motion(struct wl_listener *listener, void *d
 	wlserver_mousemotion(event->unaccel_dx, event->unaccel_dy, event->time_msec);
 }
 
+static bool wlserver_apply_constraint( double *dx, double *dy );
+
+static void wlserver_handle_pointer_motion_absolute(struct wl_listener *listener, void *data)
+{
+	struct wlr_pointer_motion_absolute_event *event = (struct wlr_pointer_motion_absolute_event *) data;
+
+	if ( !g_nOutputWidth || !g_nOutputHeight )
+		return;
+
+	wlserver.physical_cursor_move = true;
+
+	double tx = ( event->x * g_nOutputWidth  + focusedWindowOffsetX ) * focusedWindowScaleX;
+	double ty = ( event->y * g_nOutputHeight + focusedWindowOffsetY ) * focusedWindowScaleY;
+
+	if ( wlserver.GetCursorConstraint() )
+	{
+		const double x = wlserver.mouse_surface_cursorx;
+		const double y = wlserver.mouse_surface_cursory;
+		double dx = tx - x;
+		double dy = ty - y;
+		if ( !wlserver_apply_constraint( &dx, &dy ) )
+			return;
+
+		tx = x + dx;
+		ty = y + dy;
+	}
+
+	wlserver_mousewarp( tx, ty, event->time_msec, false );
+}
+
 void wlserver_open_steam_menu( bool qam )
 {
 	gamescope_xwayland_server_t *server = wlserver_get_xwayland_server( 0 );
@@ -545,6 +575,7 @@ static void wlserver_handle_pointer_destroy(struct wl_listener *listener, void *
 	struct wlserver_pointer *pointer = wl_container_of( listener, pointer, destroy );
 
 	wl_list_remove( &pointer->motion.link );
+	wl_list_remove( &pointer->motion_absolute.link );
 	wl_list_remove( &pointer->button.link );
 	wl_list_remove( &pointer->axis.link );
 	wl_list_remove( &pointer->frame.link );
@@ -603,6 +634,8 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
 
 			pointer->motion.notify = wlserver_handle_pointer_motion;
 			wl_signal_add( &pointer->wlr->events.motion, &pointer->motion );
+			pointer->motion_absolute.notify = wlserver_handle_pointer_motion_absolute;
+			wl_signal_add( &pointer->wlr->events.motion_absolute, &pointer->motion_absolute );
 			pointer->button.notify = wlserver_handle_pointer_button;
 			wl_signal_add( &pointer->wlr->events.button, &pointer->button );
 			pointer->axis.notify = wlserver_handle_pointer_axis;
