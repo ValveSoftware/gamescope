@@ -48,6 +48,7 @@
 #include "vblankmanager.hpp"
 #include "wlserver.hpp"
 #include "refresh_rate.h"
+#include "WaylandServer/DrmLease.h"
 #include <sys/utsname.h>
 
 #include "wlr_begin.hpp"
@@ -334,6 +335,10 @@ namespace gamescope
 		};
 		      PlaneProperties &GetProperties()       { return m_Props; }
 		const PlaneProperties &GetProperties() const { return m_Props; }
+
+		// Our libliftoff handle for this plane. Null while the plane is leased
+		// out, so liftoff never touches it.
+		struct liftoff_plane *pLiftoffPlane = nullptr;
 	private:
 		CAutoDeletePtr<drmModePlane> m_pPlane;
 		PlaneProperties m_Props;
@@ -391,6 +396,7 @@ namespace gamescope
 			std::optional<CDRMAtomicProperty> vrr_capable;
 			std::optional<CDRMAtomicProperty> EDID;
 			std::optional<CDRMAtomicProperty> Broadcast_RGB;
+			std::optional<CDRMAtomicProperty> non_desktop; // "non-desktop", set by the kernel for HMDs. Immutable.
 			std::optional<CDRMAtomicProperty> DUMMY_END;
 		};
 		      ConnectorProperties &GetProperties()       { return m_Props; }
@@ -602,6 +608,442 @@ static void drm_unset_mode( struct drm_t *drm, bool force );
 static void drm_unset_connector( struct drm_t *drm );
 static void drm_update_screen_disabled( struct drm_t *drm );
 
+/////////////////////////
+// DRM leasing (wp_drm_lease_device_v1)
+//
+// Lets a VR runtime take a head-mounted display in direct mode while gamescope
+// stays DRM master. A lease hands a connector, a free CRTC and a primary plane
+// to the client. All of the state below is owned by the steamcompmgr thread
+// (where every atomic commit happens); the Wayland side only talks to it
+// through s_LeaseOps.
+/////////////////////////
+
+gamescope::ConVar<bool> cv_drm_lease_enable( "drm_lease_enable", true, "Offer non-desktop connectors (VR headsets) to clients through wp_drm_lease_device_v1." );
+
+struct DRMLease_t
+{
+	uint64_t ulId = 0;
+	uint32_t uLesseeId = 0;
+	std::vector<uint32_t> connectorIds;
+	std::vector<uint32_t> crtcIds;
+	std::vector<uint32_t> planeIds;
+};
+
+struct DRMLeaseOp_t
+{
+	enum Type_t { Create, Revoke } eType;
+	uint64_t ulId;
+	std::vector<uint32_t> connectorIds;
+};
+
+static std::mutex s_LeaseOpsMutex;
+static std::vector<DRMLeaseOp_t> s_LeaseOps;
+
+static std::vector<DRMLease_t> s_DRMLeases;
+static std::vector<gamescope::DrmLease::ConnectorInfo> s_PublishedLeaseConnectors;
+static bool s_bLeaseConnectorsPublished = false;
+
+static bool drm_is_object_leased( uint32_t uObjectId )
+{
+	for ( const DRMLease_t &lease : s_DRMLeases )
+	{
+		if ( std::find( lease.connectorIds.begin(), lease.connectorIds.end(), uObjectId ) != lease.connectorIds.end() ||
+		     std::find( lease.crtcIds.begin(), lease.crtcIds.end(), uObjectId ) != lease.crtcIds.end() ||
+		     std::find( lease.planeIds.begin(), lease.planeIds.end(), uObjectId ) != lease.planeIds.end() )
+			return true;
+	}
+	return false;
+}
+
+// Connectors listed in GAMESCOPE_DRM_LEASE_CONNECTORS (comma separated, eg. "HDMI-A-1")
+// are leasable even if the kernel did not flag them non-desktop.
+static bool drm_connector_forced_leasable( const char *pszName )
+{
+	static const std::vector<std::string> s_ForcedNames = []()
+	{
+		std::vector<std::string> names;
+		const char *pszEnv = getenv( "GAMESCOPE_DRM_LEASE_CONNECTORS" );
+		if ( pszEnv && *pszEnv )
+		{
+			std::string sEnv = pszEnv;
+			size_t uStart = 0;
+			while ( uStart <= sEnv.size() )
+			{
+				size_t uEnd = sEnv.find( ',', uStart );
+				if ( uEnd == std::string::npos )
+					uEnd = sEnv.size();
+				if ( uEnd > uStart )
+					names.emplace_back( sEnv.substr( uStart, uEnd - uStart ) );
+				uStart = uEnd + 1;
+			}
+		}
+		return names;
+	}();
+
+	return std::find( s_ForcedNames.begin(), s_ForcedNames.end(), pszName ) != s_ForcedNames.end();
+}
+
+// Non-desktop connectors (HMDs) are never used as gamescope's own output.
+static bool drm_connector_is_non_desktop( gamescope::CDRMConnector *pConnector )
+{
+	if ( pConnector->GetProperties().non_desktop && pConnector->GetProperties().non_desktop->GetCurrentValue() != 0 )
+		return true;
+
+	return drm_connector_forced_leasable( pConnector->GetName() );
+}
+
+static gamescope::CDRMConnector *drm_find_connector( struct drm_t *drm, uint32_t uConnectorId )
+{
+	auto iter = drm->connectors.find( uConnectorId );
+	return iter != drm->connectors.end() ? &iter->second : nullptr;
+}
+
+static std::vector<gamescope::DrmLease::ConnectorInfo> drm_lease_compute_available( struct drm_t *drm )
+{
+	std::vector<gamescope::DrmLease::ConnectorInfo> available;
+	if ( !cv_drm_lease_enable )
+		return available;
+
+	for ( auto &iter : drm->connectors )
+	{
+		gamescope::CDRMConnector *pConnector = &iter.second;
+
+		if ( pConnector->GetModeConnector()->connection != DRM_MODE_CONNECTED )
+			continue;
+		if ( pConnector == drm->pConnector )
+			continue;
+		if ( !drm_connector_is_non_desktop( pConnector ) )
+			continue;
+		if ( drm_is_object_leased( pConnector->GetObjectId() ) )
+			continue;
+
+		std::string sDescription;
+		if ( pConnector->GetMake() && pConnector->GetModel() )
+			sDescription = std::string( pConnector->GetMake() ) + " " + pConnector->GetModel();
+		else if ( pConnector->GetModel() )
+			sDescription = pConnector->GetModel();
+		else
+			sDescription = pConnector->GetName();
+
+		available.push_back( gamescope::DrmLease::ConnectorInfo
+		{
+			.uConnectorId = pConnector->GetObjectId(),
+			.sName = pConnector->GetName(),
+			.sDescription = std::move( sDescription ),
+		} );
+	}
+
+	std::sort( available.begin(), available.end(),
+		[]( const auto &a, const auto &b ) { return a.uConnectorId < b.uConnectorId; } );
+
+	return available;
+}
+
+static void drm_lease_restore_liftoff_planes( struct drm_t *drm, const std::vector<uint32_t> &planeIds )
+{
+	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
+	{
+		if ( pPlane->pLiftoffPlane )
+			continue;
+		if ( std::find( planeIds.begin(), planeIds.end(), pPlane->GetObjectId() ) == planeIds.end() )
+			continue;
+
+		pPlane->pLiftoffPlane = liftoff_plane_create( drm->lo_device, pPlane->GetObjectId() );
+		if ( !pPlane->pLiftoffPlane )
+			drm_log.errorf( "lease: failed to give plane %u back to liftoff", pPlane->GetObjectId() );
+	}
+}
+
+// Returns the lease fd, or -1.
+static int drm_lease_create( struct drm_t *drm, uint64_t ulId, const std::vector<uint32_t> &connectorIds )
+{
+	if ( !cv_drm_lease_enable )
+		return -1;
+
+	DRMLease_t lease{ .ulId = ulId };
+
+	for ( uint32_t uConnectorId : connectorIds )
+	{
+		gamescope::CDRMConnector *pConnector = drm_find_connector( drm, uConnectorId );
+		if ( !pConnector ||
+		     pConnector == drm->pConnector ||
+		     pConnector->GetModeConnector()->connection != DRM_MODE_CONNECTED ||
+		     !drm_connector_is_non_desktop( pConnector ) ||
+		     drm_is_object_leased( uConnectorId ) )
+		{
+			drm_log.errorf( "lease %lu: connector %u is not available for lease", (unsigned long)ulId, uConnectorId );
+			return -1;
+		}
+
+		gamescope::CDRMCRTC *pLeaseCRTC = nullptr;
+		for ( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC : drm->crtcs )
+		{
+			if ( !( pConnector->GetPossibleCRTCMask() & pCRTC->GetCRTCMask() ) )
+				continue;
+			if ( pCRTC.get() == drm->pCRTC || drm_is_object_leased( pCRTC->GetObjectId() ) )
+				continue;
+			if ( std::find( lease.crtcIds.begin(), lease.crtcIds.end(), pCRTC->GetObjectId() ) != lease.crtcIds.end() )
+				continue;
+
+			pLeaseCRTC = pCRTC.get();
+			break;
+		}
+
+		if ( !pLeaseCRTC )
+		{
+			drm_log.errorf( "lease %lu: no free CRTC for connector %s", (unsigned long)ulId, pConnector->GetName() );
+			return -1;
+		}
+
+		gamescope::CDRMPlane *pLeasePlane = nullptr;
+		for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
+		{
+			if ( pPlane->GetProperties().type->GetCurrentValue() != DRM_PLANE_TYPE_PRIMARY )
+				continue;
+			if ( !( pPlane->GetModePlane()->possible_crtcs & pLeaseCRTC->GetCRTCMask() ) )
+				continue;
+			if ( pPlane.get() == drm->pPrimaryPlane || drm_is_object_leased( pPlane->GetObjectId() ) )
+				continue;
+			if ( std::find( lease.planeIds.begin(), lease.planeIds.end(), pPlane->GetObjectId() ) != lease.planeIds.end() )
+				continue;
+
+			// Don't steal a plane liftoff is currently scanning out on our own CRTC.
+			drmModePlane *pKernelPlane = drmModeGetPlane( drm->fd, pPlane->GetObjectId() );
+			const uint32_t uKernelCRTC = pKernelPlane ? pKernelPlane->crtc_id : 0;
+			if ( pKernelPlane )
+				drmModeFreePlane( pKernelPlane );
+			if ( uKernelCRTC != 0 && uKernelCRTC != pLeaseCRTC->GetObjectId() )
+				continue;
+
+			pLeasePlane = pPlane.get();
+			break;
+		}
+
+		if ( !pLeasePlane )
+		{
+			drm_log.errorf( "lease %lu: no free primary plane for connector %s", (unsigned long)ulId, pConnector->GetName() );
+			return -1;
+		}
+
+		lease.connectorIds.push_back( pConnector->GetObjectId() );
+		lease.crtcIds.push_back( pLeaseCRTC->GetObjectId() );
+		lease.planeIds.push_back( pLeasePlane->GetObjectId() );
+
+		drm_log.infof( "lease %lu: %s -> CRTC %u, plane %u", (unsigned long)ulId, pConnector->GetName(), pLeaseCRTC->GetObjectId(), pLeasePlane->GetObjectId() );
+	}
+
+	// Take the planes away from liftoff first: it disables every plane it
+	// manages but isn't using, which would blank the headset on our next commit.
+	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
+	{
+		if ( pPlane->pLiftoffPlane && std::find( lease.planeIds.begin(), lease.planeIds.end(), pPlane->GetObjectId() ) != lease.planeIds.end() )
+		{
+			liftoff_plane_destroy( pPlane->pLiftoffPlane );
+			pPlane->pLiftoffPlane = nullptr;
+		}
+	}
+
+	std::vector<uint32_t> objects;
+	objects.insert( objects.end(), lease.connectorIds.begin(), lease.connectorIds.end() );
+	objects.insert( objects.end(), lease.crtcIds.begin(), lease.crtcIds.end() );
+	objects.insert( objects.end(), lease.planeIds.begin(), lease.planeIds.end() );
+
+	int nLeaseFd = drmModeCreateLease( drm->fd, objects.data(), (int)objects.size(), O_CLOEXEC, &lease.uLesseeId );
+	if ( nLeaseFd < 0 )
+	{
+		drm_log.errorf( "lease %lu: drmModeCreateLease failed: %s", (unsigned long)ulId, strerror( -nLeaseFd ) );
+		drm_lease_restore_liftoff_planes( drm, lease.planeIds );
+		return -1;
+	}
+
+	drm_log.infof( "lease %lu: created, lessee %u", (unsigned long)ulId, lease.uLesseeId );
+	s_DRMLeases.push_back( std::move( lease ) );
+	return nLeaseFd;
+}
+
+// Turns off what the lessee left on screen and hands the planes back to liftoff.
+static void drm_lease_cleanup( struct drm_t *drm, const DRMLease_t &lease )
+{
+	drmModeAtomicReq *req = drmModeAtomicAlloc();
+	std::vector<gamescope::CDRMAtomicProperty *> touched;
+
+	auto set = [&]( std::optional<gamescope::CDRMAtomicProperty> &oProp, uint64_t ulValue )
+	{
+		if ( oProp && oProp->SetPendingValue( req, ulValue, true ) >= 0 )
+			touched.push_back( &*oProp );
+	};
+
+	for ( uint32_t uConnectorId : lease.connectorIds )
+	{
+		if ( gamescope::CDRMConnector *pConnector = drm_find_connector( drm, uConnectorId ) )
+			set( pConnector->GetProperties().CRTC_ID, 0 );
+	}
+
+	for ( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC : drm->crtcs )
+	{
+		if ( std::find( lease.crtcIds.begin(), lease.crtcIds.end(), pCRTC->GetObjectId() ) == lease.crtcIds.end() )
+			continue;
+		set( pCRTC->GetProperties().ACTIVE, 0 );
+		set( pCRTC->GetProperties().MODE_ID, 0 );
+	}
+
+	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
+	{
+		if ( std::find( lease.planeIds.begin(), lease.planeIds.end(), pPlane->GetObjectId() ) == lease.planeIds.end() )
+			continue;
+		set( pPlane->GetProperties().FB_ID, 0 );
+		set( pPlane->GetProperties().CRTC_ID, 0 );
+	}
+
+	int ret = drmModeAtomicCommit( drm->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr );
+	for ( gamescope::CDRMAtomicProperty *pProp : touched )
+	{
+		if ( ret == 0 )
+			pProp->OnCommit();
+		else
+			pProp->Rollback();
+	}
+	if ( ret != 0 )
+		drm_log.errorf( "lease %lu: failed to turn off leased objects: %s", (unsigned long)lease.ulId, strerror( -ret ) );
+	drmModeAtomicFree( req );
+
+	drm_lease_restore_liftoff_planes( drm, lease.planeIds );
+}
+
+static void drm_lease_revoke_all( struct drm_t *drm )
+{
+	for ( const DRMLease_t &lease : s_DRMLeases )
+		drmModeRevokeLease( drm->fd, lease.uLesseeId );
+	s_DRMLeases.clear();
+}
+
+// Runs on the steamcompmgr thread, from PollState.
+static void drm_lease_process( struct drm_t *drm, bool bConnectorsChanged )
+{
+	std::vector<DRMLeaseOp_t> ops;
+	{
+		std::scoped_lock lock( s_LeaseOpsMutex );
+		ops.swap( s_LeaseOps );
+	}
+
+	std::vector<std::pair<uint64_t, int>> created;
+	std::vector<uint64_t> finished;
+
+	for ( DRMLeaseOp_t &op : ops )
+	{
+		if ( op.eType == DRMLeaseOp_t::Create )
+		{
+			created.emplace_back( op.ulId, drm_lease_create( drm, op.ulId, op.connectorIds ) );
+		}
+		else
+		{
+			auto iter = std::find_if( s_DRMLeases.begin(), s_DRMLeases.end(), [&]( const DRMLease_t &l ) { return l.ulId == op.ulId; } );
+			if ( iter == s_DRMLeases.end() )
+				continue;
+
+			drm_log.infof( "lease %lu: revoking", (unsigned long)op.ulId );
+			drmModeRevokeLease( drm->fd, iter->uLesseeId );
+			DRMLease_t lease = std::move( *iter );
+			s_DRMLeases.erase( iter );
+			drm_lease_cleanup( drm, lease );
+		}
+	}
+
+	// A lease also ends when the lessee closes its fd (eg. SteamVR exits).
+	if ( !s_DRMLeases.empty() )
+	{
+		drmModeLesseeListPtr pLessees = drmModeListLessees( drm->fd );
+		if ( pLessees )
+		{
+			for ( auto iter = s_DRMLeases.begin(); iter != s_DRMLeases.end(); )
+			{
+				const bool bAlive = std::find( pLessees->lessees, pLessees->lessees + pLessees->count, iter->uLesseeId ) != pLessees->lessees + pLessees->count;
+				if ( bAlive )
+				{
+					iter++;
+					continue;
+				}
+
+				drm_log.infof( "lease %lu: lessee %u went away", (unsigned long)iter->ulId, iter->uLesseeId );
+				finished.push_back( iter->ulId );
+				DRMLease_t lease = std::move( *iter );
+				iter = s_DRMLeases.erase( iter );
+				drm_lease_cleanup( drm, lease );
+			}
+			drmFree( pLessees );
+		}
+	}
+
+	const bool bRecompute = bConnectorsChanged || !ops.empty() || !finished.empty() || !s_bLeaseConnectorsPublished;
+	if ( !bRecompute )
+		return;
+
+	std::vector<gamescope::DrmLease::ConnectorInfo> available = drm_lease_compute_available( drm );
+	const bool bPublish = !s_bLeaseConnectorsPublished || available != s_PublishedLeaseConnectors;
+
+	if ( created.empty() && finished.empty() && !bPublish )
+		return;
+
+	wlserver_lock();
+	for ( auto &[ ulId, nFd ] : created )
+		gamescope::DrmLease::OnLeaseCreated( ulId, nFd );
+	for ( uint64_t ulId : finished )
+		gamescope::DrmLease::OnLeaseFinished( ulId );
+	if ( bPublish )
+		gamescope::DrmLease::SetAvailableConnectors( available );
+	wlserver_unlock();
+
+	if ( bPublish )
+	{
+		s_PublishedLeaseConnectors = std::move( available );
+		s_bLeaseConnectorsPublished = true;
+	}
+}
+
+int drm_lease_open_client_fd()
+{
+	// Same as wlroots: open the node again, so the client gets its own
+	// non-master file description it can only use to accept leases.
+	if ( g_DRM.fd < 0 )
+		return -1;
+
+	char *pszPath = drmGetDeviceNameFromFd2( g_DRM.fd );
+	if ( !pszPath )
+		return -1;
+
+	int nFd = open( pszPath, O_RDWR | O_CLOEXEC );
+	if ( nFd < 0 )
+		drm_log.errorf_errno( "lease: failed to open %s", pszPath );
+	free( pszPath );
+
+	if ( nFd >= 0 && drmIsMaster( nFd ) && drmDropMaster( nFd ) != 0 )
+	{
+		drm_log.errorf( "lease: failed to drop master on client fd" );
+		close( nFd );
+		return -1;
+	}
+
+	return nFd;
+}
+
+void drm_lease_queue_create( uint64_t ulLeaseId, std::vector<uint32_t> connectorIds )
+{
+	{
+		std::scoped_lock lock( s_LeaseOpsMutex );
+		s_LeaseOps.push_back( DRMLeaseOp_t{ DRMLeaseOp_t::Create, ulLeaseId, std::move( connectorIds ) } );
+	}
+	nudge_steamcompmgr();
+}
+
+void drm_lease_queue_revoke( uint64_t ulLeaseId )
+{
+	{
+		std::scoped_lock lock( s_LeaseOpsMutex );
+		s_LeaseOps.push_back( DRMLeaseOp_t{ DRMLeaseOp_t::Revoke, ulLeaseId, {} } );
+	}
+	nudge_steamcompmgr();
+}
+
 static constexpr uint32_t s_kSteamDeckLCDRates[] =
 {
 	40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
@@ -657,6 +1099,9 @@ static gamescope::CDRMCRTC *find_crtc_for_connector( struct drm_t *drm, gamescop
 {
 	for ( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC : drm->crtcs )
 	{
+		if ( drm_is_object_leased( pCRTC->GetObjectId() ) )
+			continue;
+
 		if ( pConnector->GetPossibleCRTCMask() & pCRTC->GetCRTCMask() )
 			return pCRTC.get();
 	}
@@ -731,6 +1176,9 @@ static gamescope::CDRMPlane *find_primary_plane(struct drm_t *drm)
 
 	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
 	{
+		if ( drm_is_object_leased( pPlane->GetObjectId() ) )
+			continue;
+
 		if ( pPlane->GetModePlane()->possible_crtcs & drm->pCRTC->GetCRTCMask() )
 		{
 			if ( pPlane->GetProperties().type->GetCurrentValue() == DRM_PLANE_TYPE_PRIMARY )
@@ -746,6 +1194,9 @@ static gamescope::CDRMPlane *find_any_primary_plane(struct drm_t *drm)
 {
 	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
 	{
+		if ( drm_is_object_leased( pPlane->GetObjectId() ) )
+			continue;
+
 		if ( pPlane->GetProperties().type->GetCurrentValue() == DRM_PLANE_TYPE_PRIMARY )
 			return pPlane.get();
 	}
@@ -1328,6 +1779,10 @@ static bool setup_best_connector(struct drm_t *drm, bool force, bool initial)
 		if ( g_bForceInternal && pConnector->GetScreenType() == gamescope::GAMESCOPE_SCREEN_TYPE_EXTERNAL )
 			continue;
 
+		// Head-mounted displays are for leasing, never our own output.
+		if ( drm_connector_is_non_desktop( pConnector ) || drm_is_object_leased( pConnector->GetObjectId() ) )
+			continue;
+
 		int nPriority = get_connector_priority( drm, pConnector->GetName() );
 		if ( nPriority < nBestPriority )
 		{
@@ -1591,8 +2046,14 @@ bool init_drm(struct drm_t *drm, int width, int height, int refresh)
 	drm->lo_device = liftoff_device_create( drm->fd );
 	if ( drm->lo_device == nullptr )
 		return false;
-	if ( liftoff_device_register_all_planes( drm->lo_device ) < 0 )
-		return false;
+	// Register planes one by one (instead of liftoff_device_register_all_planes)
+	// so a plane can be taken away from liftoff while it is leased.
+	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
+	{
+		pPlane->pLiftoffPlane = liftoff_plane_create( drm->lo_device, pPlane->GetObjectId() );
+		if ( !pPlane->pLiftoffPlane )
+			return false;
+	}
 	
 	drm_log.infof("Connectors:");
 	for ( auto &iter : drm->connectors )
@@ -1754,6 +2215,9 @@ void finish_drm(struct drm_t *drm)
 	// clean KMS state behind. Some other KMS clients might not support all of
 	// the properties we use, e.g. "rotation" and Xorg don't play well
 	// together.
+
+	// Take back anything we leased out first, so the loops below own every object.
+	drm_lease_revoke_all( drm );
 
 	drmModeAtomicReq *req = drmModeAtomicAlloc();
 
@@ -2509,6 +2973,7 @@ namespace gamescope
 			m_Props.vrr_capable              = CDRMAtomicProperty::Instantiate( "vrr_capable",            this, *rawProperties );
 			m_Props.EDID                     = CDRMAtomicProperty::Instantiate( "EDID",                   this, *rawProperties );
 			m_Props.Broadcast_RGB            = CDRMAtomicProperty::Instantiate( "Broadcast RGB",          this, *rawProperties );
+			m_Props.non_desktop              = CDRMAtomicProperty::Instantiate( "non-desktop",            this, *rawProperties );
 		}
 
 		ParseEDID();
@@ -3173,6 +3638,10 @@ static void drm_unlink_foreign_planes( struct drm_t *drm )
 	const uint32_t uOurCRTCId = drm->pCRTC ? drm->pCRTC->GetObjectId() : 0;
 	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
 	{
+		// Leased planes belong to the lessee.
+		if ( drm_is_object_leased( pPlane->GetObjectId() ) )
+			continue;
+
 		// Ask the kernel, liftoff moves planes behind our property cache.
 		drmModePlane *pKernelPlane = drmModeGetPlane( drm->fd, pPlane->GetObjectId() );
 		if ( !pKernelPlane )
@@ -3181,7 +3650,7 @@ static void drm_unlink_foreign_planes( struct drm_t *drm )
 		const uint32_t uCRTCId = pKernelPlane->crtc_id;
 		drmModeFreePlane( pKernelPlane );
 
-		if ( uCRTCId == 0 || uCRTCId == uOurCRTCId )
+		if ( uCRTCId == 0 || uCRTCId == uOurCRTCId || drm_is_object_leased( uCRTCId ) )
 			continue;
 
 		// A CRTC that still has a mode is either disabled by the modeset below, or
@@ -3326,6 +3795,10 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
 			if ( pConnector->GetProperties().CRTC_ID->GetCurrentValue() == 0 )
 				continue;
 
+			// Leased connectors belong to the lessee.
+			if ( drm_is_object_leased( pConnector->GetObjectId() ) )
+				continue;
+
 			pConnector->GetProperties().CRTC_ID->SetPendingValue( drm->req, 0, bForceInRequest );
 
 			if ( pConnector->GetProperties().Colorspace )
@@ -3346,6 +3819,9 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
 			// We can't disable a CRTC if it's already disabled, or else the
 			// kernel will error out with "requesting event but off".
 			if ( pCRTC->GetProperties().ACTIVE->GetCurrentValue() == 0 )
+				continue;
+
+			if ( drm_is_object_leased( pCRTC->GetObjectId() ) )
 				continue;
 
 			pCRTC->GetProperties().ACTIVE->SetPendingValue( drm->req, 0, bForceInRequest );
@@ -3884,6 +4360,12 @@ namespace gamescope
 				WritePatchedEdid( g_DRM.pConnector->GetRawEDID(), g_DRM.pConnector->GetHDRInfo(), g_bRotated );
 				WriteModeListFile( g_DRM.pConnector->GetModes() );
 			}
+
+			// The available connectors are published on the next PollState.
+			wlserver_lock();
+			gamescope::DrmLease::ServerInit( wlserver.display );
+			wlserver_unlock();
+
 			return true;
 		}
 
@@ -4222,7 +4704,9 @@ namespace gamescope
 
 		virtual bool PollState() override
 		{
-			return drm_poll_state( &g_DRM );
+			bool bChanged = drm_poll_state( &g_DRM );
+			drm_lease_process( &g_DRM, bChanged );
+			return bChanged;
 		}
 
 		virtual std::shared_ptr<BackendBlob> CreateBackendBlob( const std::type_info &type, std::span<const uint8_t> data ) override
