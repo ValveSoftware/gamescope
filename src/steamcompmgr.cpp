@@ -959,6 +959,11 @@ gamescope::CAsyncWaiter<gamescope::Rc<commit_t>> g_ImageWaiter{ "gamescope_img" 
 
 gamescope::CWaiter g_SteamCompMgrWaiter;
 
+static bool win_is_layer_overlay( steamcompmgr_win_t *w )
+{
+	return w && w->isExternalOverlay && w->type == steamcompmgr_win_type_t::XDG;
+}
+
 Window x11_win(steamcompmgr_win_t *w) {
 	if (w == nullptr)
 		return None;
@@ -2584,6 +2589,22 @@ static WindowTransform_t compute_window_transform( const gamescope::Rc<commit_t>
 	int32_t sourceWidth, sourceHeight;
 	int32_t baseWidth, baseHeight;
 	float drawXOffset = 0, drawYOffset = 0;
+
+	if ( ( flags & PaintWindowFlag::NoScale ) && win_is_layer_overlay( w ) )
+	{
+		float flRatio, flOffsetX, flOffsetY;
+		wlserver_layer_overlay_fit( currentOutputWidth, currentOutputHeight, flRatio, flOffsetX, flOffsetY );
+		flOffsetX = truncf( flOffsetX + w->xdg().surface.nLayerX * flRatio );
+		flOffsetY = truncf( flOffsetY + w->xdg().surface.nLayerY * flRatio );
+
+		WindowTransform_t transform;
+		transform.currentScaleRatio = { flRatio, flRatio };
+		transform.scale = { 1.0f / flRatio, 1.0f / flRatio };
+		transform.offset = { -flOffsetX, -flOffsetY };
+		transform.focusedScale = transform.scale;
+		transform.focusedOffset = transform.offset;
+		return transform;
+	}
 
 	if ( flags & PaintWindowFlag::NoScale )
 	{
