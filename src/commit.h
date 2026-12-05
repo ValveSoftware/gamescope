@@ -70,6 +70,7 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable,
 	std::optional<wlserver_vk_swapchain_feedback> feedback = std::nullopt;
 	std::shared_ptr<gamescope::CAcquireTimelinePoint> pAcquirePoint;
 	bool bOverrideContent = false;
+	std::optional<GamescopeAppTextureColorspace> surfaceColorspace = std::nullopt;
 
 	uint64_t win_seq = 0;
 	struct wlr_surface *surf = nullptr;
