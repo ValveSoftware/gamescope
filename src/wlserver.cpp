@@ -234,26 +234,19 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 
 	if ( wlserver_xdg_surface_info )
 	{
-		if ( !wlserver_xdg_surface_info->bDoneConfigure )
-		{
-			if ( wlserver_xdg_surface_info->xdg_surface )
-				wlr_xdg_surface_schedule_configure( wlserver_xdg_surface_info->xdg_surface );
-
-			if ( wlserver_xdg_surface_info->layer_surface )
-				wlr_layer_surface_v1_configure( wlserver_xdg_surface_info->layer_surface, g_nNestedWidth, g_nNestedHeight );
-
-			wlserver_xdg_surface_info->bDoneConfigure = true;
-		}
+		// Unmapping resets configuration, so re-mapping needs a fresh configure.
+		if ( wlserver_xdg_surface_info->layer_surface && wlserver_xdg_surface_info->layer_surface->initial_commit )
+			wlr_layer_surface_v1_configure( wlserver_xdg_surface_info->layer_surface, g_nNestedWidth, g_nNestedHeight );
 	}
 
 	// Committing without buffer state is valid and commits the same buffer again.
 	// Mutter and Weston have forward progress on the frame callback in this situation,
 	// so let the commit go through. It will be duplication-eliminated later.
 
-	// Popups must be configured before they are mapped, which wlroots doesn't do.
+	// xdg surfaces must be configured before each map, which wlroots doesn't do.
 	if ( struct wlr_xdg_surface *xdg_surface = wlr_xdg_surface_try_from_wlr_surface( wlr_surface ) )
 	{
-		if ( xdg_surface->initial_commit && xdg_surface->role != WLR_XDG_SURFACE_ROLE_TOPLEVEL )
+		if ( xdg_surface->initial_commit )
 			wlr_xdg_surface_schedule_configure( xdg_surface );
 	}
 
