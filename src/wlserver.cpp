@@ -235,9 +235,36 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 
 	if ( wlserver_xdg_surface_info )
 	{
-		// Unmapping resets configuration, so re-mapping needs a fresh configure.
-		if ( wlserver_xdg_surface_info->layer_surface && wlserver_xdg_surface_info->layer_surface->initial_commit )
-			wlr_layer_surface_v1_configure( wlserver_xdg_surface_info->layer_surface, g_nNestedWidth, g_nNestedHeight );
+		if ( struct wlr_layer_surface_v1 *pLayerSurface = wlserver_xdg_surface_info->layer_surface )
+		{
+			auto [nSpaceWidth, nSpaceHeight] = wlserver_get_layer_space();
+			const auto &state = pLayerSurface->current;
+			uint32_t uWidth = state.desired_width ? state.desired_width : uint32_t( std::max<int32_t>( nSpaceWidth - state.margin.left - state.margin.right, 1 ) );
+			uint32_t uHeight = state.desired_height ? state.desired_height : uint32_t( std::max<int32_t>( nSpaceHeight - state.margin.top - state.margin.bottom, 1 ) );
+			// Unmapping resets configuration, so re-mapping needs a fresh configure.
+			if ( pLayerSurface->initialized && ( pLayerSurface->initial_commit ||
+				 uWidth != wlserver_xdg_surface_info->uLayerConfiguredWidth || uHeight != wlserver_xdg_surface_info->uLayerConfiguredHeight ) )
+			{
+				wlr_layer_surface_v1_configure( pLayerSurface, uWidth, uHeight );
+				wlserver_xdg_surface_info->uLayerConfiguredWidth = uWidth;
+				wlserver_xdg_surface_info->uLayerConfiguredHeight = uHeight;
+			}
+
+			auto place = []( bool bStart, bool bEnd, int32_t nSpace, int32_t nSize, int32_t nMarginStart, int32_t nMarginEnd )
+			{
+				if ( bStart && !bEnd )
+					return nMarginStart;
+				if ( bEnd && !bStart )
+					return nSpace - nSize - nMarginEnd;
+				if ( bStart && bEnd )
+					return nMarginStart + ( nSpace - nMarginStart - nMarginEnd - nSize ) / 2;
+				return ( nSpace - nSize ) / 2;
+			};
+			wlserver_xdg_surface_info->nLayerX = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+				nSpaceWidth, wlr_surface->current.width, state.margin.left, state.margin.right );
+			wlserver_xdg_surface_info->nLayerY = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
+				nSpaceHeight, wlr_surface->current.height, state.margin.top, state.margin.bottom );
+		}
 	}
 
 	// Committing without buffer state is valid and commits the same buffer again.
@@ -3350,6 +3377,24 @@ static struct wlr_surface *wlserver_pointer_surface_at( struct wlr_surface *surf
 	*sx = x;
 	*sy = y;
 	return surface;
+}
+
+std::pair<int, int> wlserver_get_layer_space()
+{
+	// Native clients only see server 0's wl_output, so use its size.
+	gamescope_xwayland_server_t *pServer = wlserver_get_xwayland_server( 0 );
+	struct wlr_output *pOutput = pServer ? pServer->get_output() : nullptr;
+	if ( !pOutput || pOutput->width <= 0 || pOutput->height <= 0 )
+		return { g_nNestedWidth, g_nNestedHeight };
+	return { pOutput->width, pOutput->height };
+}
+
+void wlserver_layer_overlay_fit( int nOutputWidth, int nOutputHeight, float &flRatio, float &flOffsetX, float &flOffsetY )
+{
+	auto [nSpaceWidth, nSpaceHeight] = wlserver_get_layer_space();
+	flRatio = std::min( nOutputWidth / float( nSpaceWidth ), nOutputHeight / float( nSpaceHeight ) );
+	flOffsetX = truncf( ( nOutputWidth - nSpaceWidth * flRatio ) / 2.0f );
+	flOffsetY = truncf( ( nOutputHeight - nSpaceHeight * flRatio ) / 2.0f );
 }
 
 static void wlserver_update_pointer_focus( struct wlr_surface *surface, double sx, double sy )
