@@ -60,6 +60,7 @@ struct wlserver_xdg_surface_info
 	uint32_t uLayerConfiguredHeight = 0;
 
 	std::atomic<bool> mapped = { false };
+	std::atomic<uint32_t> uLayerInputFocusMode = { 0 };
 	std::atomic<int32_t> nLayerX = { 0 };
 	std::atomic<int32_t> nLayerY = { 0 };
 
