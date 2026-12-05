@@ -8495,13 +8495,11 @@ gamescope::ConVar<bool> cv_mangoapp_per_connector{ "mangoapp_per_connector", tru
 // An untagged mangoapp reads the legacy stream, whoever spawned it.
 static bool has_legacy_mangoapp_reader()
 {
-	if ( g_steamcompmgr_xdg_focus.externalOverlayWindow )
-		return true;
-
 	// The pick skips a hidden mangoapp, which needs a frame from this stream to show again.
 	for ( steamcompmgr_win_t *w = wlserver_get_xwayland_server( 0 )->ctx->list; w; w = w->xwayland().next )
 	{
-		if ( w->bHasExternalOverlayProp && w->uMangoappMsgType == 0 )
+		// Other external overlays never read the legacy stream, which would fill the queue every mangoapp shares.
+		if ( w->bHasExternalOverlayProp && w->uMangoappMsgType == 0 && ( w->pid_name.empty() || w->pid_name == "mangoapp" ) )
 			return true;
 	}
 	return false;
