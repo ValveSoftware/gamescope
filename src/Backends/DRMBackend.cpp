@@ -133,6 +133,9 @@ struct drm_t {
 
 	std::shared_ptr<gamescope::BackendBlob> sdr_static_metadata;
 	std::shared_ptr<gamescope::BackendBlob> srgb_gamma_lut;
+	std::map<uint32_t, std::shared_ptr<gamescope::BackendBlob>> srgb_eotf_luts;
+	std::shared_ptr<gamescope::BackendBlob> regamma_lut;
+	std::shared_ptr<gamescope::BackendBlob> regamma_fix_lut;
 
 	struct drm_state_t {
 		std::shared_ptr<gamescope::BackendBlob> mode_id;
@@ -368,7 +371,8 @@ namespace gamescope
 		std::vector<std::unique_ptr<CDRMColorOp>> ops;
 		CDRMColorOp *pFixedMatrix = nullptr, *pDegammaCurve = nullptr, *pCTM = nullptr,
 		            *pShaperCurve = nullptr, *pShaperLut = nullptr, *pLut3D = nullptr,
-		            *pBlendCurve = nullptr, *pRegammaCurve = nullptr;
+		            *pBlendCurve = nullptr, *pRegammaCurve = nullptr,
+		            *pBlendLut = nullptr, *pRegammaLut = nullptr, *pRegammaFixLut = nullptr;
 		bool bFull = false;
 	};
 
@@ -2038,6 +2042,9 @@ void finish_drm(struct drm_t *drm)
 	}
 	drm->sdr_static_metadata = nullptr;
 	drm->srgb_gamma_lut = nullptr;
+	drm->srgb_eotf_luts.clear();
+	drm->regamma_lut = nullptr;
+	drm->regamma_fix_lut = nullptr;
 	drm->current = drm_t::drm_state_t{};
 	drm->pending = drm_t::drm_state_t{};
 	drm->planes.clear();
@@ -2463,9 +2470,105 @@ static std::optional<gamescope::EDRMColorOpCurve> drm_output_tf_to_regamma_curve
 	}
 }
 
+// A 1D LUT colorop holds its curve at i / (size - 1), as R, G, B and a reserved word.
+static std::shared_ptr<gamescope::BackendBlob> drm_create_colorop_lut( uint32_t uSize, const std::function<double( double )> &fnCurve )
+{
+	std::vector<uint32_t> lut( uSize * 4 );
+	for ( uint32_t i = 0; i < uSize; i++ )
+	{
+		const double flValue = std::clamp( fnCurve( double( i ) / double( uSize - 1 ) ), 0.0, 1.0 );
+		lut[ i * 4 + 0 ] = lut[ i * 4 + 1 ] = lut[ i * 4 + 2 ] = uint32_t( std::llround( flValue * 4294967295.0 ) );
+		lut[ i * 4 + 3 ] = 0;
+	}
+
+	return GetBackend()->CreateBackendBlob( typeid( uint32_t ),
+		std::span<const uint8_t>( reinterpret_cast<const uint8_t *>( lut.data() ), lut.size() * sizeof( uint32_t ) ) );
+}
+
+static double drm_srgb_eotf( double flValue )
+{
+	return flValue <= 0.04045 ? flValue / 12.92 : std::pow( ( flValue + 0.055 ) / 1.055, 2.4 );
+}
+
+static double drm_srgb_inverse_eotf( double flValue )
+{
+	return flValue <= 0.0031308 ? flValue * 12.92 : 1.055 * std::pow( flValue, 1.0 / 2.4 ) - 0.055;
+}
+
+static gamescope::BackendBlob *drm_get_srgb_eotf_lut( struct drm_t *drm, uint32_t uSize )
+{
+	std::shared_ptr<gamescope::BackendBlob> &pLut = drm->srgb_eotf_luts[ uSize ];
+	if ( !pLut )
+		pLut = drm_create_colorop_lut( uSize, drm_srgb_eotf );
+	return pLut.get();
+}
+
+static gamescope::CDRMColorOp *drm_get_crtc_regamma_lut( struct drm_t *drm )
+{
+	gamescope::CDRMColorPipeline *p = drm->pCRTC ? drm->pCRTC->GetColorPipeline() : nullptr;
+	return p ? p->pRegammaLut : nullptr;
+}
+
+// Where flValue sits along a nondecreasing table sampled at i / (size - 1).
+static double drm_invert_table( const std::vector<double> &flTable, double flValue )
+{
+	const auto it = std::lower_bound( flTable.begin() + 1, flTable.end() - 1, flValue );
+	const size_t i = size_t( it - flTable.begin() ) - 1;
+	const double flSpan = flTable[ i + 1 ] - flTable[ i ];
+	const double flT = flSpan > 0.0 ? std::clamp( ( flValue - flTable[ i ] ) / flSpan, 0.0, 1.0 ) : 0.0;
+	return ( double( i ) + flT ) / double( flTable.size() - 1 );
+}
+
+static bool drm_build_regamma_luts( struct drm_t *drm, gamescope::CDRMColorPipeline *p )
+{
+	const uint32_t uSize = p->pRegammaLut->GetSize();
+	if ( !drm->regamma_lut || drm->regamma_lut->GetData().size() != uSize * 4 * sizeof( uint32_t ) )
+	{
+		drm->regamma_lut = drm_create_colorop_lut( uSize, drm_srgb_inverse_eotf );
+		drm->regamma_fix_lut = nullptr;
+		if ( !drm->regamma_lut )
+			return false;
+	}
+
+	if ( !p->pRegammaFixLut )
+		return true;
+	const size_t uFixBytes = p->pRegammaFixLut->GetSize() * 4 * sizeof( uint32_t );
+	if ( drm->regamma_fix_lut && drm->regamma_fix_lut->GetData().size() == uFixBytes )
+		return true;
+
+	// The first LUT interpolates the encode between its entries, so the second one encodes what it really passes on.
+	std::vector<double> flRegamma( uSize );
+	const uint32_t *pRegamma = reinterpret_cast<const uint32_t *>( drm->regamma_lut->GetData().data() );
+	for ( uint32_t i = 0; i < uSize; i++ )
+		flRegamma[ i ] = pRegamma[ i * 4 + 1 ] / 4294967295.0;
+
+	// Planes decode through only a few LUT entries, so undo that decode rather than the exact curve.
+	std::vector<double> flDecode;
+	for ( std::unique_ptr<gamescope::CDRMPlane> &pPlane : drm->planes )
+	{
+		gamescope::CDRMColorPipeline *pPlanePipeline = pPlane->GetColorPipeline();
+		if ( !pPlanePipeline || !pPlanePipeline->pBlendLut || pPlanePipeline->pBlendLut->GetSize() < 2 )
+			continue;
+		for ( uint32_t i = 0; i < pPlanePipeline->pBlendLut->GetSize(); i++ )
+			flDecode.push_back( drm_srgb_eotf( double( i ) / double( pPlanePipeline->pBlendLut->GetSize() - 1 ) ) );
+		break;
+	}
+
+	drm->regamma_fix_lut = drm_create_colorop_lut( p->pRegammaFixLut->GetSize(), [ & ]( double flValue )
+	{
+		const double flLinear = drm_invert_table( flRegamma, flValue );
+		return flDecode.empty() ? drm_srgb_inverse_eotf( flLinear ) : drm_invert_table( flDecode, flLinear );
+	} );
+	return drm->regamma_fix_lut != nullptr;
+}
+
 // Whether something after the blender can re-encode planes decoded with this TF.
 static bool drm_can_regamma( struct drm_t *drm, amdgpu_transfer_function tf )
 {
+	// A 1D LUT pipeline only gets the sRGB curves, like GAMMA_LUT.
+	if ( drm_get_crtc_regamma_lut( drm ) )
+		return tf == AMDGPU_TRANSFER_FUNCTION_SRGB_EOTF && drm_build_regamma_luts( drm, drm->pCRTC->GetColorPipeline() );
+
 	if ( gamescope::CDRMColorOp *pRegammaCurve = drm_get_crtc_regamma_curve( drm ) )
 	{
 		std::optional<gamescope::EDRMColorOpCurve> oCurve = drm_output_tf_to_regamma_curve( tf );
@@ -2934,6 +3037,11 @@ namespace gamescope
 				[ pColorOp ]( EDRMColorOpCurve eCurve ){ return pColorOp->GetCurveValue( eCurve ).has_value(); } );
 		};
 
+		// A pipeline without curves can decode for blending with the 1D LUT that ends it.
+		if ( FindOp( EDRMColorOpType::Curve1D, 0, uCount ) == uCount && uCount > 0 &&
+		     pPipeline->ops[ uCount - 1 ]->GetType() == EDRMColorOpType::Lut1D )
+			pPipeline->pBlendLut = pPipeline->ops[ uCount - 1 ].get();
+
 		pPipeline->bFull =
 			OffersCurves( pPipeline->pDegammaCurve, { EDRMColorOpCurve::SRGB_EOTF, EDRMColorOpCurve::PQ_125_EOTF, EDRMColorOpCurve::BT2020_Inverse_OETF } ) &&
 			pPipeline->pCTM &&
@@ -3031,21 +3139,35 @@ namespace gamescope
 		{
 			pipeline.pLut3D = nullptr;
 			pipeline.pRegammaCurve = nullptr;
+			pipeline.pRegammaLut = nullptr;
+			pipeline.pRegammaFixLut = nullptr;
 			for ( std::unique_ptr<CDRMColorOp> &pColorOp : pipeline.ops )
 			{
-				if ( pColorOp->GetType() == EDRMColorOpType::Lut3D && pColorOp->GetSize() == s_nLutEdgeSize3d )
+				// 1D LUTs ahead of the 3D LUT re-encode before it, so they work together.
+				if ( pColorOp->GetType() == EDRMColorOpType::Lut1D && !pipeline.pLut3D && pColorOp->GetSize() >= 2 )
+				{
+					if ( !pipeline.pRegammaLut )
+						pipeline.pRegammaLut = pColorOp.get();
+					else if ( !pipeline.pRegammaFixLut )
+						pipeline.pRegammaFixLut = pColorOp.get();
+				}
+				else if ( pColorOp->GetType() == EDRMColorOpType::Lut3D && pColorOp->GetSize() == s_nLutEdgeSize3d )
 					pipeline.pLut3D = pColorOp.get();
 				else if ( pColorOp->GetType() == EDRMColorOpType::Curve1D && !pipeline.pRegammaCurve &&
 				          pColorOp->GetCurveValue( EDRMColorOpCurve::SRGB_Inverse_EOTF ) )
 					pipeline.pRegammaCurve = pColorOp.get();
 			}
 
+			// Only a pipeline without curves re-encodes with LUTs.
+			if ( std::any_of( pipeline.ops.begin(), pipeline.ops.end(), []( const std::unique_ptr<CDRMColorOp> &pColorOp ){ return pColorOp->GetType() == EDRMColorOpType::Curve1D; } ) )
+				pipeline.pRegammaLut = pipeline.pRegammaFixLut = nullptr;
+
 			// The 3D LUT takes encoded values, so a pipeline that has one never re-encodes.
 			if ( pipeline.pLut3D )
 				pipeline.pRegammaCurve = nullptr;
 		}
 
-		std::erase_if( m_ColorPipelines, []( const CDRMColorPipeline &pipeline ){ return !pipeline.pLut3D && !pipeline.pRegammaCurve; } );
+		std::erase_if( m_ColorPipelines, []( const CDRMColorPipeline &pipeline ){ return !pipeline.pLut3D && !pipeline.pRegammaCurve && !pipeline.pRegammaLut; } );
 	}
 
 	/////////////////////////
@@ -3519,7 +3641,9 @@ static bool drm_plane_fits_color_need( gamescope::CDRMPlane *pPlane, uint32_t uC
 	if ( ( uColorNeed & k_ColorNeedLuts ) && !p->bFull )
 		return false;
 
-	if ( ( uColorNeed & k_ColorNeedBlendDecode ) && ( !p->pBlendCurve || !p->pBlendCurve->GetCurveValue( gamescope::EDRMColorOpCurve::SRGB_EOTF ) ) )
+	if ( ( uColorNeed & k_ColorNeedBlendDecode ) &&
+	     ( p->pBlendLut ? !drm_get_srgb_eotf_lut( &g_DRM, p->pBlendLut->GetSize() )
+	                    : !p->pBlendCurve || !p->pBlendCurve->GetCurveValue( gamescope::EDRMColorOpCurve::SRGB_EOTF ) ) )
 		return false;
 
 	if ( ( uColorNeed & k_ColorNeedBlendDecodePQ ) && ( !p->pBlendCurve || !p->pBlendCurve->GetCurveValue( gamescope::EDRMColorOpCurve::PQ_125_EOTF ) ) )
@@ -3551,7 +3675,8 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 			     ( ( uColorNeed & k_ColorNeedCTM ) && !bFullColorPipeline ) ||
 			     ( ( uColorNeed & k_ColorNeedEncodedGain ) && !drm->pending.encoded_gain_ctm_id[ uEOTF ] ) ||
 			     ( ( uColorNeed & k_ColorNeedBlendDecode ) && !cv_drm_debug_disable_regamma_tf &&
-			       !drm_get_crtc_regamma_curve( drm ) && !drm->srgb_gamma_lut ) ||
+			       !drm_get_crtc_regamma_curve( drm ) && !drm->srgb_gamma_lut &&
+			       !( drm_get_crtc_regamma_lut( drm ) && drm_build_regamma_luts( drm, drm->pCRTC->GetColorPipeline() ) ) ) ||
 			     ( ( uColorNeed & k_ColorNeedLuts ) && !cv_drm_debug_disable_shaper_and_3dlut &&
 			       ( !drm->pending.shaperlut_colorop_id[ uEOTF ] || !drm->pending.lut3d_colorop_id[ uEOTF ] ) ) )
 			{
@@ -3847,6 +3972,7 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 					if ( ( pOp == p->pFixedMatrix && ( uColorNeed & k_ColorNeedFixedMatrix ) ) ||
 					     ( pOp == p->pCTM && ( uColorNeed & ( k_ColorNeedCTM | k_ColorNeedEncodedGain ) ) ) ||
 					     ( pOp == p->pBlendCurve && ( uColorNeed & ( k_ColorNeedBlendDecode | k_ColorNeedBlendDecodePQ ) ) ) ||
+					     ( pOp == p->pBlendLut && ( uColorNeed & k_ColorNeedBlendDecode ) ) ||
 					     ( bLuts && ( pOp == p->pDegammaCurve || pOp == p->pShaperCurve || pOp == p->pShaperLut || pOp == p->pLut3D ) ) )
 						continue;
 
@@ -3911,7 +4037,17 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 					std::optional<gamescope::EDRMColorOpCurve> blend_tf = ( uColorNeed & k_ColorNeedBlendDecodePQ )
 						? gamescope::EDRMColorOpCurve::PQ_125_EOTF
 						: gamescope::EDRMColorOpCurve::SRGB_EOTF;
-					drm_set_colorop_curve( drm->req, p->pBlendCurve, !cv_drm_debug_disable_blend_tf ? blend_tf : std::nullopt );
+					if ( p->pBlendCurve )
+					{
+						drm_set_colorop_curve( drm->req, p->pBlendCurve, !cv_drm_debug_disable_blend_tf ? blend_tf : std::nullopt );
+					}
+					else
+					{
+						gamescope::BackendBlob *pDecode = !cv_drm_debug_disable_blend_tf ? drm_get_srgb_eotf_lut( drm, p->pBlendLut->GetSize() ) : nullptr;
+						p->pBlendLut->GetProperties().BYPASS->SetPendingValue( drm->req, pDecode ? 0 : 1, true );
+						if ( pDecode )
+							p->pBlendLut->GetProperties().DATA->SetPendingValue( drm->req, pDecode->GetBlobValue(), true );
+					}
 				}
 
 				bColorOpsChanged |= drm_property_changed( pPlane->GetProperties().COLOR_PIPELINE );
@@ -4140,7 +4276,7 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
 			drm->pending.output_tf = AMDGPU_TRANSFER_FUNCTION_DEFAULT;
 		}
 	}
-	else if ( drm_supports_color_pipeline( drm ) && frameInfo->applyOutputColorMgmt &&
+	else if ( ( drm_supports_color_pipeline( drm ) || drm_get_crtc_regamma_lut( drm ) ) && frameInfo->applyOutputColorMgmt &&
 	          !cv_drm_debug_disable_output_tf && !bSinglePlane )
 	{
 		const amdgpu_transfer_function tf = frameInfo->outputEncodingEOTF == EOTF_PQ
@@ -4321,17 +4457,30 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
 				oRegamma = drm_output_tf_to_regamma_curve( drm->pending.output_tf );
 
 			gamescope::CDRMColorOp *pActive = pLut3D ? p->pLut3D : ( oRegamma ? p->pRegammaCurve : nullptr );
+			const bool bRegammaLut = p && p->pRegammaLut && !cv_drm_debug_disable_regamma_tf &&
+				drm->pending.output_tf == AMDGPU_TRANSFER_FUNCTION_SRGB_EOTF && drm_build_regamma_luts( drm, p );
 
-			drm->pCRTC->GetProperties().COLOR_PIPELINE->SetPendingValue( drm->req, pActive ? p->uId : 0lu, true );
-			if ( pActive )
+			drm->pCRTC->GetProperties().COLOR_PIPELINE->SetPendingValue( drm->req, pActive || bRegammaLut ? p->uId : 0lu, true );
+			if ( pActive || bRegammaLut )
 			{
 				for ( std::unique_ptr<gamescope::CDRMColorOp> &pColorOp : p->ops )
-					pColorOp->GetProperties().BYPASS->SetPendingValue( drm->req, pColorOp.get() == pActive ? 0 : 1, true );
+				{
+					const bool bOn = pColorOp.get() == pActive ||
+						( bRegammaLut && ( pColorOp.get() == p->pRegammaLut || ( pColorOp.get() == p->pRegammaFixLut && drm->regamma_fix_lut ) ) );
+					pColorOp->GetProperties().BYPASS->SetPendingValue( drm->req, bOn ? 0 : 1, true );
+				}
 
 				if ( pLut3D )
 					p->pLut3D->GetProperties().DATA->SetPendingValue( drm->req, pLut3D->GetBlobValue(), true );
-				else
+				else if ( oRegamma )
 					drm_set_colorop_curve( drm->req, p->pRegammaCurve, oRegamma );
+
+				if ( bRegammaLut )
+				{
+					p->pRegammaLut->GetProperties().DATA->SetPendingValue( drm->req, drm->regamma_lut->GetBlobValue(), true );
+					if ( drm->regamma_fix_lut )
+						p->pRegammaFixLut->GetProperties().DATA->SetPendingValue( drm->req, drm->regamma_fix_lut->GetBlobValue(), true );
+				}
 			}
 		}
 	}
