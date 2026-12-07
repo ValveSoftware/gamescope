@@ -4261,7 +4261,8 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
 	assert( drm->req == nullptr );
 	drm->req = drmModeAtomicAlloc();
 
-	bool bSinglePlane = frameInfo->layers.count() < 2 && cv_drm_single_plane_optimizations;
+	// LUT pipelines re-encode a little differently from the bare 3D LUT, so one plane takes the same path as several.
+	bool bSinglePlane = frameInfo->layers.count() < 2 && cv_drm_single_plane_optimizations && !drm_get_crtc_regamma_lut( drm );
 
 	if ( drm_supports_color_mgmt( &g_DRM ) && frameInfo->applyOutputColorMgmt )
 	{
