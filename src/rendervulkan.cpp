@@ -3520,6 +3520,42 @@ static bool vulkan_defer_output_images()
 	return !GetBackend()->UsesVulkanSwapchain();
 }
 
+bool vulkan_ensure_8bpc_output_images()
+{
+	VulkanOutput_t *pOutput = &g_output;
+	if ( pOutput->outputImages8bpc.size() == 3 )
+		return true;
+
+	const uint32_t uDRMFormat = pOutput->uOutputFormat == DRM_FORMAT_XBGR2101010 ? DRM_FORMAT_XBGR8888 : DRM_FORMAT_XRGB8888;
+
+	CVulkanTexture::createFlags outputImageflags;
+	outputImageflags.bFlippable = true;
+	outputImageflags.bStorage = true;
+	outputImageflags.bTransferSrc = true;
+	outputImageflags.bSampled = true;
+	outputImageflags.bOutputImage = true;
+
+	uint32_t uOutputWidth = g_nOutputWidth;
+	uint32_t uOutputHeight = g_nOutputHeight;
+	if ( g_uOutputRotation & 1u )
+		std::swap( uOutputWidth, uOutputHeight );
+
+	pOutput->outputImages8bpc.clear();
+	for ( uint32_t i = 0; i < 3; i++ )
+	{
+		gamescope::OwningRc<CVulkanTexture> pImage = new CVulkanTexture();
+		if ( !pImage->BInit( uOutputWidth, uOutputHeight, 1u, uDRMFormat, outputImageflags ) )
+		{
+			vk_log.errorf( "failed to allocate 8-bit output images" );
+			pOutput->outputImages8bpc.clear();
+			return false;
+		}
+		pOutput->outputImages8bpc.push_back( std::move( pImage ) );
+	}
+
+	return true;
+}
+
 static bool vulkan_ensure_output_images()
 {
 	if ( !vulkan_defer_output_images() )
@@ -3536,6 +3572,7 @@ static bool vulkan_ensure_output_images()
 	// A half-made set would pass the check above, so the next use tries again from nothing.
 	pOutput->outputImages.clear();
 	pOutput->outputImagesPartialOverlay.clear();
+	pOutput->outputImages8bpc.clear();
 	return false;
 }
 
@@ -3545,6 +3582,7 @@ bool vulkan_remake_output_images()
 	g_device.waitIdle();
 
 	pOutput->nOutImage = 0;
+	pOutput->outputImages8bpc.clear();
 
 	// Delete screenshot/capture textures to be remade if needed
 	for (auto& pScreenshotTexture : pOutput->pScreenshotTextures)
@@ -4467,8 +4505,12 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 	gamescope::Rc<CVulkanTexture> compositeImage;
 	if ( pOutputOverride )
 		compositeImage = pOutputOverride;
+	else if ( partial )
+		compositeImage = g_output.outputImagesPartialOverlay[ g_output.nOutImage ];
+	else if ( frameInfo->output8bpc )
+		compositeImage = g_output.outputImages8bpc[ g_output.nOutImage ];
 	else
-		compositeImage = partial ? g_output.outputImagesPartialOverlay[ g_output.nOutImage ] : g_output.outputImages[ g_output.nOutImage ];
+		compositeImage = g_output.outputImages[ g_output.nOutImage ];
 
 	// Overrides (screenshots, upscale cache) are logical-sized, so never rotated.
 	const uint32_t uOutputRotation = pOutputOverride ? 0u : g_uOutputRotation;
@@ -4768,7 +4810,7 @@ bool vulkan_format_supports_features(VkFormat format, VkFormatFeatureFlags featu
 	return false;
 }
 
-gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer )
+gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer, bool b8bpc )
 {
 	// A remake drops the deferred images until the next composite makes them.
 	if ( g_output.outputImages.empty() )
@@ -4795,6 +4837,8 @@ gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool d
 		return g_output.outputImagesPartialOverlay[ nOutImage ];
 	}
 
+	if ( b8bpc )
+		return g_output.outputImages8bpc.empty() ? nullptr : g_output.outputImages8bpc[ nOutImage ];
 
 	return g_output.outputImages[ nOutImage ];
 }

@@ -4210,6 +4210,36 @@ static gamescope::BackendBlob *drm_get_crtc_lut3d( struct drm_t *drm, const stru
 	return drm->pending.lut3d_colorop_id[ *oEOTF ].get();
 }
 
+// Whether a composite can stop at blending and leave the rest to the CRTC LUTs, as scanout does.
+static bool drm_composite_uses_crtc_luts( struct drm_t *drm, const struct FrameInfo_t *frameInfo )
+{
+	// Slider drags force composition so that each step doesn't reload the 3D LUT through KMS.
+	if ( !drm_get_crtc_regamma_lut( drm ) || !frameInfo->applyOutputColorMgmt || frameInfo->outputEncodingEOTF == EOTF_PQ || g_bColorSliderInUse )
+		return false;
+
+	// The composite is 8-bit, which would drop precision from wider layers.
+	for ( int i = 0; i < frameInfo->layers.count(); i++ )
+	{
+		const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
+		if ( !layer.tex )
+			return false;
+		switch ( layer.tex->drmFormat() )
+		{
+			case DRM_FORMAT_XRGB8888:
+			case DRM_FORMAT_ARGB8888:
+			case DRM_FORMAT_XBGR8888:
+			case DRM_FORMAT_ABGR8888:
+			case DRM_FORMAT_RGB565:
+				break;
+			default:
+				return false;
+		}
+	}
+
+	return drm_get_crtc_lut3d( drm, frameInfo ) ||
+		std::none_of( std::begin( frameInfo->lut3D ), std::end( frameInfo->lut3D ), []( const auto &pLut ) { return pLut != nullptr; } );
+}
+
 /* Prepares an atomic commit for the provided scene-graph. Returns 0 on success,
  * negative errno on failure or if the scene-graph can't be presented directly. */
 int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameInfo )
@@ -5173,6 +5203,25 @@ namespace gamescope
 			// in time so we don't lose layers.
 			bool bDefer = !bNeedsFullComposite && ( !m_bWasCompositing || m_bWasPartialCompositing );
 
+			// Only present composites advance the output ring, so the last one is still on screen.
+			const bool bReuseLastComposite = pFrameInfo->bRepeatFrame && bNeedsFullComposite &&
+				m_bWasCompositing && !m_bWasPartialCompositing &&
+				!( m_bLastCompositeUsedCRTCLuts && m_bCRTCLutCompositeFailed ) &&
+				vulkan_get_last_output_image( false, false, m_bLastCompositeUsedCRTCLuts ) != nullptr;
+
+			bool bCompositeForCRTCLuts = m_bLastCompositeUsedCRTCLuts;
+			if ( !bReuseLastComposite )
+			{
+				bCompositeForCRTCLuts = bNeedsFullComposite && !m_bCRTCLutCompositeFailed &&
+					drm_composite_uses_crtc_luts( &g_DRM, pFrameInfo );
+				if ( bCompositeForCRTCLuts && !vulkan_ensure_8bpc_output_images() )
+				{
+					m_bCRTCLutCompositeFailed = true;
+					bCompositeForCRTCLuts = false;
+				}
+			}
+			compositeFrameInfo.output8bpc = bCompositeForCRTCLuts;
+
 			// If doing a partial composition then remove the baseplane
 			// from our frameinfo to composite.
 			if ( !bNeedsFullComposite )
@@ -5180,9 +5229,11 @@ namespace gamescope
 				for ( int i = 1; i < compositeFrameInfo.layers.count(); i++ )
 					compositeFrameInfo.layers.get( i - 1 ) = compositeFrameInfo.layers.get( i );
 				compositeFrameInfo.layers.pop();
+			}
 
-				// When doing partial composition, apply the shaper + 3D LUT stuff
-				// at scanout.
+			// Partial composites and those going through the CRTC LUTs leave the shaper + 3D LUT to scanout.
+			if ( !bNeedsFullComposite || bCompositeForCRTCLuts )
+			{
 				for ( uint32_t nEOTF = 0; nEOTF < EOTF_Count; nEOTF++ ) {
 					compositeFrameInfo.shaperLut[ nEOTF ] = nullptr;
 					compositeFrameInfo.lut3D[ nEOTF ] = nullptr;
@@ -5194,15 +5245,12 @@ namespace gamescope
 			if ( bDefer && !!( g_uCompositeDebug & CompositeDebugFlag::Markers ) )
 				g_uCompositeDebug |= CompositeDebugFlag::Markers_Partial;
 
-			// Only present composites advance the output ring, so the last one is still on screen.
-			const bool bReuseLastComposite = pFrameInfo->bRepeatFrame && bNeedsFullComposite &&
-				m_bWasCompositing && !m_bWasPartialCompositing && vulkan_get_last_output_image( false, false ) != nullptr;
-
 			if ( !bReuseLastComposite )
 			{
 				std::optional oCompositeResult = vulkan_composite( &compositeFrameInfo, nullptr, !bNeedsFullComposite );
 
 				m_bWasCompositing = true;
+				m_bLastCompositeUsedCRTCLuts = bCompositeForCRTCLuts;
 
 				g_uCompositeDebug &= ~CompositeDebugFlag::Markers_Partial;
 
@@ -5221,7 +5269,7 @@ namespace gamescope
 
 			if ( bNeedsFullComposite )
 			{
-				presentCompFrameInfo.applyOutputColorMgmt = false;
+				presentCompFrameInfo.applyOutputColorMgmt = bCompositeForCRTCLuts;
 				FrameInfo_t::Layer_t *baseLayer = presentCompFrameInfo.layers.push();
 				assert( baseLayer );
 				baseLayer->scale.x = 1.0;
@@ -5229,8 +5277,8 @@ namespace gamescope
 				baseLayer->opacity = 1.0;
 				baseLayer->zpos = g_zposBase;
 
-				baseLayer->tex = vulkan_get_last_output_image( false, false );
-				baseLayer->applyColorMgmt = false;
+				baseLayer->tex = vulkan_get_last_output_image( false, false, bCompositeForCRTCLuts );
+				baseLayer->applyColorMgmt = bCompositeForCRTCLuts;
 
 				baseLayer->filter = GamescopeUpscaleFilter::NEAREST;
 				baseLayer->ctm = nullptr;
@@ -5304,6 +5352,14 @@ namespace gamescope
 
 			if ( ret != 0 )
 			{
+				// Fall back to the 10-bit composite for good, which any plane can take.
+				if ( bCompositeForCRTCLuts )
+				{
+					m_bCRTCLutCompositeFailed = true;
+					xwm_log.errorf( "Failed to flip a composite through the CRTC LUTs (%s), compositing them instead", strerror( -ret ) );
+					return Present( pFrameInfo, bAsync );
+				}
+
 				if ( g_DRM.current.mode_id == 0 )
 				{
 					xwm_log.errorf("We failed our modeset and have no mode to fall back to! (Initial modeset failed?): %s", strerror(-ret));
@@ -5525,6 +5581,8 @@ namespace gamescope
 	private:
 		bool m_bWasCompositing = false;
 		bool m_bWasPartialCompositing = false;
+		bool m_bLastCompositeUsedCRTCLuts = false;
+		bool m_bCRTCLutCompositeFailed = false;
 		int m_nLastSingleOverlayZPos = 0;
 
 		uint32_t m_uNextPresentCtx = 0;
