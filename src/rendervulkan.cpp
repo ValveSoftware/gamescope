@@ -3392,11 +3392,14 @@ bool vulkan_make_swapchain( VulkanOutput_t *pOutput )
 			return false;
 	}
 
-	VkFenceCreateInfo fenceInfo = {
-		.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-	};
+	if ( pOutput->acquireFence == VK_NULL_HANDLE )
+	{
+		VkFenceCreateInfo fenceInfo = {
+			.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+		};
 
-	g_device.vk.CreateFence( g_device.device(), &fenceInfo, nullptr, &pOutput->acquireFence );
+		g_device.vk.CreateFence( g_device.device(), &fenceInfo, nullptr, &pOutput->acquireFence );
+	}
 
 	vulkan_update_swapchain_hdr_metadata(pOutput);
 
