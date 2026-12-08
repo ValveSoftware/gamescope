@@ -109,7 +109,7 @@ struct xwayland_ctx_t final : public gamescope::IWaitable
 	std::optional<bool> obTouchPointerEmulation;
 
 	std::vector< steamcompmgr_win_t* > GetPossibleFocusWindows();
-	void DetermineAndApplyFocus( const std::vector< steamcompmgr_win_t* > &vecPossibleFocusWindows );
+	void DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > vecPossibleFocusWindows );
 
 	struct {
 		Atom steamAtom;
