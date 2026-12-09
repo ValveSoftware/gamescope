@@ -3155,11 +3155,34 @@ static void paint_pipewire()
 	if ( !bAppIdMatches )
 		return;
 
+	steamcompmgr_win_t *pExternalOverlay = ( !ulFocusAppId && pFocus->externalOverlayWindow && pFocus->externalOverlayWindow->opacity )
+		? pFocus->externalOverlayWindow : nullptr;
+
+	uint64_t ulExternalOverlayState = 0;
+	if ( !ulFocusAppId )
+	{
+		auto addVisible = [&]( steamcompmgr_win_t *w )
+		{
+			const uint64_t ulCommitId = ( w && w->opacity ) ? window_last_done_commit_id( w ) : 0;
+			if ( !ulCommitId )
+				return;
+
+			ulExternalOverlayState = ( ulExternalOverlayState * 31 + w->seq ) * 31 + w->opacity;
+			// X11 overlays are left out because mangoapp commits after every game frame and would flood the stream.
+			if ( win_is_layer_overlay( w ) )
+				ulExternalOverlayState = ulExternalOverlayState * 31 + ulCommitId;
+		};
+		addVisible( pFocus->externalOverlayWindow );
+		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
+			addVisible( extra );
+	}
+
 	// If the commits are the same as they were last time, don't repaint and don't push a new buffer on the stream.
 	static uint64_t s_ulLastFocusCommitId = 0;
 	static uint64_t s_ulLastOverrideCommitId = 0;
 	static uint64_t s_ulLastUnderlayCommitId = 0;
 	static uint64_t s_ulLastDecorationCommitId = 0;
+	static uint64_t s_ulLastExternalOverlayState = 0;
 
 	uint64_t ulFocusCommitId = window_last_done_commit_id( pFocus->focusWindow );
 	uint64_t ulOverrideCommitId = window_last_done_commit_id( pFocus->overrideWindow );
@@ -3176,13 +3199,15 @@ static void paint_pipewire()
 	if ( ulFocusCommitId == s_ulLastFocusCommitId &&
 	     ulOverrideCommitId == s_ulLastOverrideCommitId &&
 	     ulUnderlayCommitId == s_ulLastUnderlayCommitId &&
-	     ulDecorationCommitId == s_ulLastDecorationCommitId )
+	     ulDecorationCommitId == s_ulLastDecorationCommitId &&
+	     ulExternalOverlayState == s_ulLastExternalOverlayState )
 		return;
 
 	s_ulLastFocusCommitId = ulFocusCommitId;
 	s_ulLastOverrideCommitId = ulOverrideCommitId;
 	s_ulLastUnderlayCommitId = ulUnderlayCommitId;
 	s_ulLastDecorationCommitId = ulDecorationCommitId;
+	s_ulLastExternalOverlayState = ulExternalOverlayState;
 
 	uint32_t uWidth = s_pPipewireBuffer->texture->width();
 	uint32_t uHeight = s_pPipewireBuffer->texture->height();
@@ -3199,7 +3224,8 @@ static void paint_pipewire()
 	steamcompmgr_win_t *fit = pFocus->overrideWindow;
 
 	// Leave room for the overlay painted below.
-	const int nReservedLayers = ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity ) ? 1 : 0;
+	const int nReservedLayers = ( ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity ) ? 1 : 0 ) +
+		( pExternalOverlay ? 1 : 0 );
 	frameInfo.nReservedLayers = nReservedLayers;
 
 	paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, PaintWindowFlag::SurfaceTree, 1.0f, fit );
@@ -3220,6 +3246,43 @@ static void paint_pipewire()
 
 			if ( decoration->opacity )
 				paint_window( pFocus, decoration, pFocus->focusWindow, &frameInfo, nullptr, PaintWindowFlag::NoFilter, 1.0f, decoration );
+		}
+	}
+
+	auto paintExternalOverlay = [&]( steamcompmgr_win_t *w )
+	{
+		gamescope::Rc<commit_t> lastCommit;
+		get_window_last_done_commit( w, lastCommit );
+
+		FrameInfo_t::Layer_t *pLayer = paint_window_commit( lastCommit, w, w, &frameInfo, nullptr,
+			PaintWindowFlag::NoScale | PaintWindowFlag::NoFilter | ( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 ) );
+
+		// NoScale is 1:1 in stream pixels while X11 overlay content is laid out in output pixels.
+		if ( pLayer && !win_is_layer_overlay( w ) )
+		{
+			const float flScale = std::max( uBackupWidth / float( uWidth ), uBackupHeight / float( uHeight ) );
+			pLayer->scale.x *= flScale;
+			pLayer->scale.y *= flScale;
+		}
+	};
+
+	if ( pExternalOverlay )
+		paintExternalOverlay( pExternalOverlay );
+
+	if ( !ulFocusAppId )
+	{
+		const int nStillReserved = nReservedLayers - ( pExternalOverlay ? 1 : 0 );
+		int nVisible = 0;
+		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
+			nVisible += external_overlay_ready( extra ) ? 1 : 0;
+		int nDrop = nVisible - ( k_nMaxLayers - nStillReserved - frameInfo.layers.count() );
+
+		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
+		{
+			if ( !external_overlay_ready( extra ) || nDrop-- > 0 )
+				continue;
+
+			paintExternalOverlay( extra );
 		}
 	}
 
