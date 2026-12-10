@@ -2724,6 +2724,10 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 	if ( std::optional<GamescopeAppTextureColorspace> hdrColorspace =
 	         wlserver_surface_hdr_colorspace( surface ) )
 		layer->colorspace = *hdrColorspace;
+	else if ( pTex->isP010() )
+		// Undeclared P010 is HDR10: the sampler already applied the BT.2020
+		// matrix, the PQ transfer function is still ours to undo.
+		layer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ;
 	else if ( pTex->isYcbcr() )
 		layer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU;
 	else

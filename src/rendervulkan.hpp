@@ -203,7 +203,13 @@ public:
 
 	inline bool isYcbcr() const
 	{
-		return format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+		return format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+		       format() == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+	}
+
+	inline bool isP010() const
+	{
+		return format() == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
 	}
 
 	int memoryFence();
@@ -845,6 +851,7 @@ public:
 	bool BInit(VkInstance instance, VkSurfaceKHR surface);
 
 	VkSampler sampler(SamplerState key);
+	VkSampler ycbcrSampler( bool b10Bit ) const { return b10Bit ? m_ycbcrSampler10 : m_ycbcrSampler; }
 	VkPipeline pipeline(ShaderType type, uint32_t layerCount = 1, uint32_t ycbcrMask = 0, uint32_t blur_layers = 0, uint32_t colorspace_mask = 0, uint32_t output_eotf = EOTF_Gamma22, bool itm_enable = false);
 	int32_t findMemoryType( VkMemoryPropertyFlags properties, uint32_t requiredTypeBits );
 	std::unique_ptr<CVulkanCmdBuffer> commandBuffer();
@@ -926,6 +933,9 @@ protected:
 	VkQueue m_generalQueue = nullptr;
 	VkSamplerYcbcrConversion m_ycbcrConversion = VK_NULL_HANDLE;
 	VkSampler m_ycbcrSampler = VK_NULL_HANDLE;
+	// P010 needs its own conversion, a sampler's conversion is fixed at creation.
+	VkSamplerYcbcrConversion m_ycbcrConversion10 = VK_NULL_HANDLE;
+	VkSampler m_ycbcrSampler10 = VK_NULL_HANDLE;
 	VkDescriptorSetLayout m_descriptorSetLayout = VK_NULL_HANDLE;
 	VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
 	VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
