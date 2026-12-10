@@ -5504,7 +5504,12 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	// Clients aim an untagged overlay at the app we report as focused.
 	const bool bUseUntaggedOverlays = pFocus == GetCurrentFocus();
 
-	if ( !pFocus->externalOverlayWindow && bUseUntaggedOverlays )
+	auto isOwnLayerOverlay = [&]( steamcompmgr_win_t *w )
+	{
+		return win_is_layer_overlay( w ) && pFocus->focusWindow && w->pid > 0 && w->pid == pFocus->focusWindow->pid;
+	};
+
+	if ( !pFocus->externalOverlayWindow && bUseUntaggedOverlays && !isOwnLayerOverlay( g_steamcompmgr_xdg_focus.externalOverlayWindow ) )
 	{
 		pFocus->externalOverlayWindow = g_steamcompmgr_xdg_focus.externalOverlayWindow;
 	}
@@ -5520,6 +5525,8 @@ determine_and_apply_focus( global_focus_t *pFocus )
 			if ( w->type == steamcompmgr_win_type_t::XWAYLAND && w->xwayland().a.map_state != IsViewable )
 				return;
 			if ( w->type == steamcompmgr_win_type_t::XDG && !w->xdg().surface.mapped )
+				return;
+			if ( isOwnLayerOverlay( w ) )
 				return;
 			pFocus->extraExternalOverlayWindows.push_back( w );
 		};
