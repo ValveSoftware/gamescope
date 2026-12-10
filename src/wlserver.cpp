@@ -2366,6 +2366,7 @@ void layer_shell_surface_new(struct wl_listener *listener, void *data)
 	surface_info->layer_surface = layer_surface;
 
 	surface_info->win->isExternalOverlay = true;
+	wl_client_get_credentials( wl_resource_get_client( layer_surface->resource ), &surface_info->win->pid, nullptr, nullptr );
 }
 
 #if HAVE_LIBEIS
