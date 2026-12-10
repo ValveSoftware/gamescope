@@ -26,8 +26,6 @@ gamescope.config.known_displays.gpd_win4_lcd = {
         debug("Generating mode "..refresh.."Hz for GPD Win 4")
         local mode = base_mode
 
-        gamescope.modegen.set_resolution(mode, 1920, 1080)
-
         -- Horizontal timings: Hfront, Hsync, Hback
         gamescope.modegen.set_h_timings(mode, 72, 8, 16)
         -- Vertical timings: Vfront, Vsync, Vback
