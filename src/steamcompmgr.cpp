@@ -5290,7 +5290,7 @@ steamcompmgr_xdg_determine_and_apply_focus( const std::vector< steamcompmgr_win_
 		if (window->isOverlay)
 			g_steamcompmgr_xdg_focus.overlayWindow = window.get();
 
-		if (window->isExternalOverlay)
+		if (window->isExternalOverlay && window->xdg().surface.mapped)
 			g_steamcompmgr_xdg_focus.externalOverlayWindow = window.get();
 	}
 
