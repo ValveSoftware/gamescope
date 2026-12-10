@@ -26,15 +26,6 @@ gamescope.config.known_displays.gpd_win4_lcd = {
         debug("Generating mode "..refresh.."Hz for GPD Win 4")
         local mode = base_mode
 
-        -- 1920x1080 is the factory mode thanks to the I2C bridge chip
-        -- inside all GPD Win 4 models, which rotates the natively
-        -- portrait panel. Units with the chip reflashed are 1080x1920.
-        local width, height = 1920, 1080
-        if base_mode.hdisplay < base_mode.vdisplay then
-            width, height = height, width
-        end
-        gamescope.modegen.set_resolution(mode, width, height)
-
         -- Horizontal timings: Hfront, Hsync, Hback
         gamescope.modegen.set_h_timings(mode, 72, 8, 16)
         -- Vertical timings: Vfront, Vsync, Vback
