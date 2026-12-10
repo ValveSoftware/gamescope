@@ -226,6 +226,16 @@ void wlserver_xdg_commit( ResListEntry_t entry )
 	nudge_steamcompmgr();
 }
 
+// An entry with no buffer tells steamcompmgr to drop the texture it holds for the surface.
+static void wlserver_queue_non_toplevel_unmap( struct wlr_surface *wlr_surface )
+{
+	ResListEntry_t entry = {};
+	entry.surf = wlr_surface;
+
+	std::lock_guard<std::mutex> lock( wlserver.non_toplevel_commit_lock );
+	wlserver.non_toplevel_commit_queue.push_back( std::move( entry ) );
+}
+
 void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	wlr_surface->current.committed = 0;
 
@@ -260,6 +270,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	VulkanWlrTexture_t *tex = (VulkanWlrTexture_t *) wlr_surface_get_texture( wlr_surface );
 	if ( tex == NULL )
 	{
+		wlserver_queue_non_toplevel_unmap( wlr_surface );
 		return;
 	}
 
@@ -723,6 +734,7 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 		if ( entry.buf )
 			wlr_buffer_unlock( entry.buf );
 	}
+	wlserver_queue_non_toplevel_unmap( surf->wlr );
 
 	{
 		std::vector<NonToplevelCommit_t> &deferred = wlserver_non_toplevel_deferred_commits();
