@@ -61,12 +61,15 @@ namespace gamescope::WaylandServer
 			return std::make_shared<CAcquireTimelinePoint>( m_pAcquireTimeline, m_ulAcquirePoint );
 		}
 
-		std::shared_ptr<CReleaseTimelinePoint> ExtractReleaseTimelinePoint() const
+		std::shared_ptr<CReleaseTimelinePoint> ExtractReleaseTimelinePoint()
 		{
+			// Commits with no new buffer share the last point because destroying a copy would signal it.
 			if ( !m_pReleaseTimeline )
-				return nullptr;
+				return m_pLastReleasePoint.lock();
 
-			return std::make_shared<CReleaseTimelinePoint>( m_pReleaseTimeline, m_ulReleasePoint );
+			auto pReleasePoint = std::make_shared<CReleaseTimelinePoint>( std::move( m_pReleaseTimeline ), m_ulReleasePoint );
+			m_pLastReleasePoint = pReleasePoint;
+			return pReleasePoint;
 		}
 
 		void Detach()
@@ -116,6 +119,7 @@ namespace gamescope::WaylandServer
 
 		std::shared_ptr<CTimeline> m_pReleaseTimeline;
 		uint64_t m_ulReleasePoint = 0;
+		std::weak_ptr<CReleaseTimelinePoint> m_pLastReleasePoint;
 	};
 
 	const struct wp_linux_drm_syncobj_surface_v1_interface CLinuxDrmSyncobjSurface::Implementation = 
