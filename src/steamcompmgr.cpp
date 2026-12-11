@@ -4898,6 +4898,8 @@ static void set_wm_state( xwayland_ctx_t *ctx, Window win, uint32_t state )
 void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > vecPossibleFocusWindows )
 {
 	xwayland_ctx_t *ctx = this;
+	// Input threads can dirty focus while this pass runs.
+	uint64_t ulFocusSerial = GetFocusSerial();
 
 	steamcompmgr_win_t *inputFocus = NULL;
 
@@ -5230,7 +5232,7 @@ void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > 
 
 	XFree(children);
 
-	ctx->focus.ulCurrentFocusSerial = GetFocusSerial();
+	ctx->focus.ulCurrentFocusSerial = ulFocusSerial;
 }
 
 wlr_surface *win_surface(steamcompmgr_win_t *window)
@@ -5402,6 +5404,8 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	gamescope_xwayland_server_t *root_server = wlserver_get_xwayland_server(0);
 	xwayland_ctx_t *root_ctx = root_server->ctx.get();
 	global_focus_t previousLocalFocus = *pFocus;
+	// Input threads can dirty focus while this pass runs.
+	uint64_t ulFocusSerial = GetFocusSerial();
 	// Reset the pick, the rest of the focus belongs to the connector.
 	static_cast<focus_t &>( *pFocus ) = focus_t{};
 	pFocus->keyboardFocusWindow = nullptr;
@@ -5940,7 +5944,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		wlserver_unlock();
 	}
 
-	pFocus->ulCurrentFocusSerial = GetFocusSerial();
+	pFocus->ulCurrentFocusSerial = ulFocusSerial;
 }
 
 static void
