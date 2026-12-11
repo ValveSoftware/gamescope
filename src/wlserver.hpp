@@ -294,6 +294,8 @@ void wlserver_notify_dropdown( struct wlr_surface *wlrsurface, int nX, int nY );
 void wlserver_mousemotion( double x, double y, uint32_t time );
 void wlserver_mousehide();
 void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic );
+// The XWM saw Xwayland's pointer at x/y (relative to pSurface). Returns true if it was a client warp we followed.
+bool wlserver_xwayland_pointer_moved( struct wlr_surface *pSurface, double x, double y );
 void wlserver_mousebutton( int button, bool press, uint32_t time );
 void wlserver_mousewheel( double x, double y, uint32_t time );
 bool wlserver_input_held();
