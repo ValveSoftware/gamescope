@@ -1820,6 +1820,9 @@ static steamcompmgr_win_t * find_win( xwayland_ctx_t *ctx, struct wlr_surface *s
 
 static gamescope::CBufferMemoizer s_BufferMemos;
 
+// The current texture of each subsurface and popup, held so its release point is not signaled early.
+static std::unordered_map<struct wlr_surface *, gamescope::Rc<CVulkanTexture>> s_NonToplevelTextures;
+
 // This really needs cleanup, this function is so silly...
 static gamescope::Rc<commit_t>
 import_commit (
@@ -8099,6 +8102,7 @@ steamcompmgr_exit(void)
 		}
 	}
 	g_steamcompmgr_xdg_wins.clear();
+	s_NonToplevelTextures.clear();
 
 	for ( auto &lut : g_ColorMgmtLuts ) lut.shutdown();
 	for ( auto &lut : g_ColorMgmtLutsOverride ) lut.shutdown();
@@ -9086,6 +9090,7 @@ static struct wlr_surface *surface_commit_root( struct wlr_surface *surface )
 static void check_new_non_toplevel_res()
 {
 	struct NonToplevelImport_t {
+		struct wlr_surface *surf;
 		std::shared_ptr<struct wlr_buffer> buf;
 		std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint;
 	};
@@ -9101,6 +9106,12 @@ static void check_new_non_toplevel_res()
 
 		for ( auto &entry : queue )
 		{
+			if ( !entry.buf )
+			{
+				imports.push_back( NonToplevelImport_t{ entry.surf } );
+				continue;
+			}
+
 			NonToplevelCommit_t commit = {};
 			commit.surf = entry.surf;
 			commit.buf = std::shared_ptr<struct wlr_buffer>( entry.buf,
@@ -9124,22 +9135,27 @@ static void check_new_non_toplevel_res()
 			commit.presentation_feedbacks = std::move( entry.presentation_feedbacks );
 			commit.pReleasePoint = std::move( entry.pReleasePoint );
 
-			imports.push_back( NonToplevelImport_t{ commit.buf, commit.pReleasePoint } );
+			imports.push_back( NonToplevelImport_t{ commit.surf, commit.buf, commit.pReleasePoint } );
 			deferred.push_back( std::move( commit ) );
 		}
 
 		wlserver_unlock();
 	}
 
-	if ( imports.empty() )
-		return;
-
-	hasRepaint = true;
-
 	// paint_surface_layer only looks textures up by buffer, so a commit whose
 	// texture has not been imported yet would not be drawn at all.
 	for ( auto &import : imports )
 	{
+		// Surfaces that were never drawn get here too, and don't need a repaint.
+		if ( !import.buf )
+		{
+			if ( s_NonToplevelTextures.erase( import.surf ) )
+				hasRepaint = true;
+			continue;
+		}
+
+		hasRepaint = true;
+
 		if ( !s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
 		{
 			struct wlr_dmabuf_attributes dmabuf = {};
@@ -9153,14 +9169,14 @@ static void check_new_non_toplevel_res()
 				s_BufferMemos.MemoizeBuffer( import.buf.get(), std::move( pTex ) );
 		}
 
-		if ( import.pReleasePoint )
+		gamescope::Rc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( import.buf.get() );
+		if ( pTex && import.pReleasePoint )
 		{
-			if ( gamescope::OwningRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
-			{
-				if ( gamescope::IBackendFb *pBackendFb = pTex->GetBackendFb() )
-					pBackendFb->SetReleasePoint( import.pReleasePoint );
-			}
+			if ( gamescope::IBackendFb *pBackendFb = pTex->GetBackendFb() )
+				pBackendFb->SetReleasePoint( import.pReleasePoint );
 		}
+
+		s_NonToplevelTextures[ import.surf ] = std::move( pTex );
 	}
 }
 
