@@ -136,6 +136,7 @@ const struct option *gamescope_options = (struct option[]){
 	{ "force-composition", no_argument, nullptr, 'c' },
 	{ "composite-debug", no_argument, nullptr, 0 },
 	{ "disable-xres", no_argument, nullptr, 'x' },
+	{ "disable-clipboard-sync", no_argument, nullptr, 0 },
 	{ "fade-out-duration", required_argument, nullptr, 0 },
 	{ "force-composition-rotation", no_argument, nullptr, 0 },
 	{ "force-orientation", required_argument, nullptr, 0 },
@@ -228,7 +229,8 @@ const char usage[] =
 	"  -f, --fullscreen               make the window fullscreen\n"
 	"  -g, --grab                     grab the keyboard\n"
 	"  --force-grab-cursor            always use relative mouse mode instead of flipping dependent on cursor visibility.\n"
-	"  --display-index                forces gamescope to use a specific display in nested mode."
+	"  --display-index                forces gamescope to use a specific display in nested mode.\n"
+	"  --disable-clipboard-sync       do not sync the clipboard and primary selection between the nested session and the host\n"
 	"\n"
 	"Embedded mode options:\n"
 	"  -O, --prefer-output            list of connectors in order of preference (ex: DP-1,DP-2,DP-3,HDMI-A-1)\n"
@@ -705,6 +707,7 @@ bool g_bExposeWayland = false;
 const char *g_sOutputName = nullptr;
 bool g_bDebugLayers = false;
 bool g_bForceDisableColorMgmt = false;
+bool g_bDisableClipboardSync = false;
 bool g_bRt = false;
 
 // This will go away when we remove the getopt stuff from vr session.
@@ -802,6 +805,8 @@ int main(int argc, char **argv)
 					g_bDebugLayers = true;
 				} else if (strcmp(opt_name, "disable-color-management") == 0) {
 					g_bForceDisableColorMgmt = true;
+				} else if (strcmp(opt_name, "disable-clipboard-sync") == 0) {
+					g_bDisableClipboardSync = true;
 				} else if (strcmp(opt_name, "xwayland-count") == 0) {
 					g_nXWaylandCount = parse_integer( optarg, opt_name );
 					if ( g_nXWaylandCount < 1 ) {
