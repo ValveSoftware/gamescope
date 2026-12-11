@@ -3029,6 +3029,20 @@ static void update_touch_scaling( const struct FrameInfo_t *frameInfo )
 	focusedWindowOffsetY = frameInfo->focusedWindowOffset.y;
 }
 
+// Layer overlays are hit-tested with the transform the last frame latched.
+static void refresh_overlay_pointer_target()
+{
+	static std::tuple<float, float, float, float, std::pair<int, int>> s_LastHitTestSpace;
+	auto hitTestSpace = std::make_tuple( focusedWindowScaleX, focusedWindowScaleY, focusedWindowOffsetX, focusedWindowOffsetY, wlserver_get_layer_space() );
+	if ( hitTestSpace == s_LastHitTestSpace )
+		return;
+	s_LastHitTestSpace = hitTestSpace;
+
+	wlserver_lock();
+	wlserver_refresh_overlay_pointer_target();
+	wlserver_unlock();
+}
+
 // Paint the ancestors nearest the pick that fit the layer budget, the override included.
 static void
 paint_override_underlays( global_focus_t *pFocus, steamcompmgr_win_t *scaleW, struct FrameInfo_t *frameInfo,
@@ -11562,6 +11576,7 @@ steamcompmgr_main(int argc, char **argv)
 		if ( bPainted )
 		{
 			GetBackend()->OnEndFrame();
+			refresh_overlay_pointer_target();
 
 			if ( hasRepaint )
 				s_ulLastContentPaintTime = get_time_in_nanos();

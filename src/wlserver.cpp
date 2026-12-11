@@ -231,6 +231,38 @@ void wlserver_xdg_commit( ResListEntry_t entry )
 	nudge_steamcompmgr();
 }
 
+static void wlserver_place_layer_surface( wlserver_xdg_surface_info *pInfo )
+{
+	struct wlr_layer_surface_v1 *pLayerSurface = pInfo->layer_surface;
+	auto [nSpaceWidth, nSpaceHeight] = wlserver_get_layer_space();
+	const auto &state = pLayerSurface->current;
+	uint32_t uWidth = state.desired_width ? state.desired_width : uint32_t( std::max<int32_t>( nSpaceWidth - state.margin.left - state.margin.right, 1 ) );
+	uint32_t uHeight = state.desired_height ? state.desired_height : uint32_t( std::max<int32_t>( nSpaceHeight - state.margin.top - state.margin.bottom, 1 ) );
+	// Unmapping resets the layer surface's configuration.
+	if ( pLayerSurface->initialized && ( pLayerSurface->initial_commit ||
+		 uWidth != pInfo->uLayerConfiguredWidth || uHeight != pInfo->uLayerConfiguredHeight ) )
+	{
+		wlr_layer_surface_v1_configure( pLayerSurface, uWidth, uHeight );
+		pInfo->uLayerConfiguredWidth = uWidth;
+		pInfo->uLayerConfiguredHeight = uHeight;
+	}
+
+	auto place = []( bool bStart, bool bEnd, int32_t nSpace, int32_t nSize, int32_t nMarginStart, int32_t nMarginEnd )
+	{
+		if ( bStart && !bEnd )
+			return nMarginStart;
+		if ( bEnd && !bStart )
+			return nSpace - nSize - nMarginEnd;
+		if ( bStart && bEnd )
+			return nMarginStart + ( nSpace - nMarginStart - nMarginEnd - nSize ) / 2;
+		return ( nSpace - nSize ) / 2;
+	};
+	pInfo->nLayerX = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+		nSpaceWidth, pLayerSurface->surface->current.width, state.margin.left, state.margin.right );
+	pInfo->nLayerY = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
+		nSpaceHeight, pLayerSurface->surface->current.height, state.margin.top, state.margin.bottom );
+}
+
 void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	wlr_surface->current.committed = 0;
 
@@ -246,33 +278,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 
 		if ( struct wlr_layer_surface_v1 *pLayerSurface = wlserver_xdg_surface_info->layer_surface )
 		{
-			auto [nSpaceWidth, nSpaceHeight] = wlserver_get_layer_space();
-			const auto &state = pLayerSurface->current;
-			uint32_t uWidth = state.desired_width ? state.desired_width : uint32_t( std::max<int32_t>( nSpaceWidth - state.margin.left - state.margin.right, 1 ) );
-			uint32_t uHeight = state.desired_height ? state.desired_height : uint32_t( std::max<int32_t>( nSpaceHeight - state.margin.top - state.margin.bottom, 1 ) );
-			// Unmapping resets the layer surface's configuration.
-			if ( pLayerSurface->initialized && ( pLayerSurface->initial_commit ||
-				 uWidth != wlserver_xdg_surface_info->uLayerConfiguredWidth || uHeight != wlserver_xdg_surface_info->uLayerConfiguredHeight ) )
-			{
-				wlr_layer_surface_v1_configure( pLayerSurface, uWidth, uHeight );
-				wlserver_xdg_surface_info->uLayerConfiguredWidth = uWidth;
-				wlserver_xdg_surface_info->uLayerConfiguredHeight = uHeight;
-			}
-
-			auto place = []( bool bStart, bool bEnd, int32_t nSpace, int32_t nSize, int32_t nMarginStart, int32_t nMarginEnd )
-			{
-				if ( bStart && !bEnd )
-					return nMarginStart;
-				if ( bEnd && !bStart )
-					return nSpace - nSize - nMarginEnd;
-				if ( bStart && bEnd )
-					return nMarginStart + ( nSpace - nMarginStart - nMarginEnd - nSize ) / 2;
-				return ( nSpace - nSize ) / 2;
-			};
-			wlserver_xdg_surface_info->nLayerX = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
-				nSpaceWidth, wlr_surface->current.width, state.margin.left, state.margin.right );
-			wlserver_xdg_surface_info->nLayerY = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
-				nSpaceHeight, wlr_surface->current.height, state.margin.top, state.margin.bottom );
+			wlserver_place_layer_surface( wlserver_xdg_surface_info );
 
 			uint32_t uInputFocusMode = 0;
 			if ( pLayerSurface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE )
@@ -3733,6 +3739,14 @@ void wlserver_layer_overlay_fit( int nOutputWidth, int nOutputHeight, float &flR
 	flOffsetY = truncf( ( nOutputHeight - nSpaceHeight * flRatio ) / 2.0f );
 }
 
+void wlserver_refresh_overlay_pointer_target()
+{
+	assert( wlserver_is_lock_held() );
+
+	if ( !wlserver.pointer_overlays.empty() )
+		wlserver_refresh_pointer_target();
+}
+
 void wlserver_set_pointer_overlays( std::vector<struct wlr_surface *> overlays )
 {
 	assert( wlserver_is_lock_held() );
@@ -4597,6 +4611,16 @@ void wlserver_set_xwayland_server_mode( size_t idx, int w, int h, int nRefreshmH
 	}
 
 	wl_log.infof("Updating mode for xwayland server #%zu: %dx%d@%d", idx, w, h, gamescope::ConvertmHzToHz( nRefreshmHz ) );
+
+	if ( idx != 0 )
+		return;
+
+	// A fixed-size layer surface has no reason to commit after a resize.
+	for ( auto &pWindow : wlserver_get_xdg_shell_windows() )
+	{
+		if ( pWindow->xdg().surface.layer_surface )
+			wlserver_place_layer_surface( &pWindow->xdg().surface );
+	}
 }
 
 // Definitely not very efficient if we end up with
