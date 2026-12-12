@@ -15,6 +15,7 @@
 #include <cinttypes>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <condition_variable>
@@ -2212,12 +2213,13 @@ LiftoffStateCacheEntry FrameInfoToLiftoffStateCacheEntry( struct drm_t *drm, con
 
 		int32_t crtcX = -frameInfo->layers.get( i ).offset.x;
 		int32_t crtcY = -frameInfo->layers.get( i ).offset.y;
-		uint64_t crtcW = srcWidth / frameInfo->layers.get( i ).scale.x;
-		uint64_t crtcH = srcHeight / frameInfo->layers.get( i ).scale.y;
+		// Reciprocal-scale error can leave the plane one pixel short.
+		uint64_t crtcW = std::lround( srcWidth / double( frameInfo->layers.get( i ).scale.x ) );
+		uint64_t crtcH = std::lround( srcHeight / double( frameInfo->layers.get( i ).scale.y ) );
 
 		if (g_bRotated && g_uOutputRotation == 0)
 		{
-			int64_t imageH = frameInfo->layers.get( i ).tex->contentHeight() / frameInfo->layers.get( i ).scale.y;
+			int64_t imageH = std::lround( frameInfo->layers.get( i ).tex->contentHeight() / double( frameInfo->layers.get( i ).scale.y ) );
 
 			const int32_t x = crtcX;
 			const uint64_t w = crtcW;
