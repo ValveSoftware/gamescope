@@ -5923,6 +5923,12 @@ get_win_icon(xwayland_ctx_t* ctx, steamcompmgr_win_t* w)
 {
 	w->icon = std::make_shared<std::vector<uint32_t>>();
 	get_prop(ctx, w->xwayland().id, ctx->atoms.netWMIcon, *w->icon.get());
+
+	// Drop it unless the property holds every pixel the header claims.
+	std::vector<uint32_t> &icon = *w->icon;
+	const uint64_t pixels = icon.size() >= 2 ? uint64_t( icon[0] ) * icon[1] : 0;
+	if ( !pixels || pixels > icon.size() - 2 )
+		icon.clear();
 }
 
 static void
