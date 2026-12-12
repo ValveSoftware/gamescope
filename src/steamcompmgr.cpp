@@ -383,10 +383,14 @@ create_color_mgmt_luts(const gamescope_color_mgmt_t& newColorMgmt, gamescope_col
 					// xwm_log.infof("G22 -> PQ");
 				}
 
+				// Virtual connectors send uncomposited SDR layers without a color transform.
+				const bool bVirtualSDROutput = GetBackend()->UsesVirtualConnectors() && newColorMgmt.outputEncodingEOTF == EOTF_Gamma22;
+				const float flSDRGamutWideness = bVirtualSDROutput ? -1.f : newColorMgmt.sdrGamutWideness;
+
 				// The final display colorimetry is used to build the output mapping, as we want a gamut-aware handling
 				// for sdrGamutWideness indepdendent of the output encoding (for SDR data), and when mapping SDR -> PQ output
 				// we only want to utilize a portion of the gamut the actual display can reproduce
-				buildSDRColorimetry( &inputColorimetry, &colorMapping, newColorMgmt.sdrGamutWideness, displayColorimetry );
+				buildSDRColorimetry( &inputColorimetry, &colorMapping, flSDRGamutWideness, displayColorimetry );
 			}
 			else if ( inputEOTF == EOTF_PQ )
 			{
