@@ -44,6 +44,7 @@
 #include <mutex>
 #include <atomic>
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <fstream>
 #include <iterator>
@@ -7865,7 +7866,13 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 		if ( bHasVec && user_vec.size() == 3 )
 		{
 			for (int i = 0; i < 3; i++)
+			{
 				vec[i] = bit_cast<float>( user_vec[i] );
+				if ( !std::isfinite( vec[i] ) )
+					vec[i] = 0.0f;
+			}
+			vec[0] = std::clamp( vec[0], 0.0f, 1.0f );
+			vec[2] = std::clamp( vec[2], 0.0f, 1.0f );
 		}
 
 		nightmode_t nightmode;
