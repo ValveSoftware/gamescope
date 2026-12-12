@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <array>
 #include <bitset>
+#include <cmath>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -370,8 +371,9 @@ struct FrameInfo_t
 				colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU;
 		}
 
-		uint32_t integerWidth() const { return tex->width() / scale.x; }
-		uint32_t integerHeight() const { return tex->height() / scale.y; }
+		// Reciprocal-scale error can leave the size one pixel short.
+		uint32_t integerWidth() const { return uint32_t( std::lround( tex->width() / double( scale.x ) ) ); }
+		uint32_t integerHeight() const { return uint32_t( std::lround( tex->height() / double( scale.y ) ) ); }
 		vec2_t offsetPixelCenter() const
 		{
 			float x = offset.x + 0.5f / scale.x;
