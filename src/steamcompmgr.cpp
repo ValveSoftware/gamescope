@@ -959,6 +959,11 @@ gamescope::CAsyncWaiter<gamescope::Rc<commit_t>> g_ImageWaiter{ "gamescope_img" 
 
 gamescope::CWaiter g_SteamCompMgrWaiter;
 
+static bool win_is_layer_overlay( steamcompmgr_win_t *w )
+{
+	return w && w->isExternalOverlay && w->type == steamcompmgr_win_type_t::XDG;
+}
+
 Window x11_win(steamcompmgr_win_t *w) {
 	if (w == nullptr)
 		return None;
@@ -2211,15 +2216,42 @@ bool MouseCursor::getTexture()
 	if ( pNestedFocus && pNestedFocus->ulNestedCursorSerial != m_ulImageSerial )
 		m_dirty = true;
 
+	uint64_t ulClientCursorSerial = wlserver_client_cursor_serial();
+	ClientCursorImage_t clientImage;
+	if ( ulClientCursorSerial != m_ulClientCursorSerial )
+	{
+		m_ulClientCursorSerial = ulClientCursorSerial;
+		m_dirty = true;
+	}
+	if ( m_dirty && ulClientCursorSerial )
+		clientImage = wlserver_client_cursor_image();
+
 	if (!m_dirty) {
 		return !m_imageEmpty;
 	}
 
-	auto *image = XFixesGetCursorImage(m_ctx->dpy);
+	XFixesCursorImage clientXImage{};
+	std::vector<unsigned long> clientXPixels;
+	XFixesCursorImage *image = nullptr;
+	if ( ulClientCursorSerial )
+	{
+		clientXPixels.assign( clientImage.pixels.begin(), clientImage.pixels.end() );
+		clientXImage.width = clientImage.nWidth;
+		clientXImage.height = clientImage.nHeight;
+		clientXImage.xhot = clientImage.nHotspotX;
+		clientXImage.yhot = clientImage.nHotspotY;
+		clientXImage.pixels = clientXPixels.data();
+		image = &clientXImage;
+	}
+	else
+	{
+		image = XFixesGetCursorImage(m_ctx->dpy);
+	}
 
 	if (!image) {
 		return false;
 	}
+	auto freeImage = [&]() { if ( image != &clientXImage ) XFree( image ); };
 
 	// Unique across Xwaylands, so a focus can tell whose read it last sent.
 	static uint64_t s_ulCursorImageSerial = 0;
@@ -2246,7 +2278,8 @@ bool MouseCursor::getTexture()
 	// Assume the cursor is fully translucent unless proven otherwise.
 	bool bNoCursor = true;
 
-	std::vector<uint32_t> cursorBuffer;
+	// Even an empty client image needs storage for the full-surface scan.
+	std::vector<uint32_t> cursorBuffer( surfaceWidth * surfaceHeight );
 
 	int nContentWidth = image->width;
 	int nContentHeight = image->height;
@@ -2268,7 +2301,6 @@ bool MouseCursor::getTexture()
 									 (unsigned char *)resizeBuffer.data(), nDesiredWidth, nDesiredHeight, 0,
 									 4, 3, STBIR_FLAG_ALPHA_PREMULTIPLIED );
 
-			cursorBuffer = std::vector<uint32_t>(surfaceWidth * surfaceHeight);
 			for (int i = 0; i < nDesiredHeight; i++)
 			{
 				for (int j = 0; j < nDesiredWidth; j++)
@@ -2285,7 +2317,6 @@ bool MouseCursor::getTexture()
 		}
 		else
 		{
-			cursorBuffer = std::vector<uint32_t>(surfaceWidth * surfaceHeight);
 			for (int i = 0; i < image->height; i++)
 			{
 				for (int j = 0; j < image->width; j++)
@@ -2322,6 +2353,7 @@ bool MouseCursor::getTexture()
 	if (m_imageEmpty) {
 		if ( pNestedFocus )
 			pMouseConnector->GetNestedHints()->SetCursorImage( nullptr );
+		freeImage();
 		return false;
 	}
 
@@ -2350,7 +2382,7 @@ bool MouseCursor::getTexture()
 	}
 
 	assert(m_texture);
-	XFree(image);
+	freeImage();
 
 	return true;
 }
@@ -2385,6 +2417,17 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 
 	int32_t sourceWidth = window->GetGeometry().nWidth;
 	int32_t sourceHeight = window->GetGeometry().nHeight;
+
+	// Compositing scales a native window by its buffer size.
+	if ( window->type == steamcompmgr_win_type_t::XDG && sourceWidth > 0 && sourceHeight > 0 )
+	{
+		const int32_t nBufferWidth = window->xdg().surface.nBufferWidth;
+		const int32_t nBufferHeight = window->xdg().surface.nBufferHeight;
+		winX = winX * nBufferWidth / sourceWidth;
+		winY = winY * nBufferHeight / sourceHeight;
+		sourceWidth = nBufferWidth;
+		sourceHeight = nBufferHeight;
+	}
 
 	if ( fit )
 	{
@@ -2586,6 +2629,22 @@ static WindowTransform_t compute_window_transform( const gamescope::Rc<commit_t>
 	int32_t sourceWidth, sourceHeight;
 	int32_t baseWidth, baseHeight;
 	float drawXOffset = 0, drawYOffset = 0;
+
+	if ( ( flags & PaintWindowFlag::NoScale ) && win_is_layer_overlay( w ) )
+	{
+		float flRatio, flOffsetX, flOffsetY;
+		wlserver_layer_overlay_fit( currentOutputWidth, currentOutputHeight, flRatio, flOffsetX, flOffsetY );
+		flOffsetX = truncf( flOffsetX + w->xdg().surface.nLayerX * flRatio );
+		flOffsetY = truncf( flOffsetY + w->xdg().surface.nLayerY * flRatio );
+
+		WindowTransform_t transform;
+		transform.currentScaleRatio = { flRatio, flRatio };
+		transform.scale = { 1.0f / flRatio, 1.0f / flRatio };
+		transform.offset = { -flOffsetX, -flOffsetY };
+		transform.focusedScale = transform.scale;
+		transform.focusedOffset = transform.offset;
+		return transform;
+	}
 
 	if ( flags & PaintWindowFlag::NoScale )
 	{
@@ -2970,6 +3029,20 @@ static void update_touch_scaling( const struct FrameInfo_t *frameInfo )
 	focusedWindowScaleY = frameInfo->focusedWindowScale.y;
 	focusedWindowOffsetX = frameInfo->focusedWindowOffset.x;
 	focusedWindowOffsetY = frameInfo->focusedWindowOffset.y;
+}
+
+// Layer overlays are hit-tested with the transform the last frame latched.
+static void refresh_overlay_pointer_target()
+{
+	static std::tuple<float, float, float, float, std::pair<int, int>> s_LastHitTestSpace;
+	auto hitTestSpace = std::make_tuple( focusedWindowScaleX, focusedWindowScaleY, focusedWindowOffsetX, focusedWindowOffsetY, wlserver_get_layer_space() );
+	if ( hitTestSpace == s_LastHitTestSpace )
+		return;
+	s_LastHitTestSpace = hitTestSpace;
+
+	wlserver_lock();
+	wlserver_refresh_overlay_pointer_target();
+	wlserver_unlock();
 }
 
 // Paint the ancestors nearest the pick that fit the layer budget, the override included.
@@ -3443,15 +3516,34 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 	// If we have any layers that aren't a cursor or overlay, then we have valid contents for presentation.
 	const bool bValidContents = frameInfo.layers.count() > 0;
 
-  	if (externalOverlay && cv_paint_external_overlay_plane )
+	if ( cv_paint_external_overlay_plane )
 	{
-		if (externalOverlay->opacity)
+		const PaintWindowFlags uExternalOverlayFlags = PaintWindowFlag::NoScale | PaintWindowFlag::NoFilter |
+			( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 );
+		int nStillReserved = nReservedLayers;
+
+		if ( externalOverlay && externalOverlay->opacity )
 		{
-			paint_window(pFocus, externalOverlay, externalOverlay, &frameInfo, pFocus->cursor, PaintWindowFlag::NoScale | PaintWindowFlag::NoFilter |
-				( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 ) );
+			paint_window( pFocus, externalOverlay, externalOverlay, &frameInfo, pFocus->cursor, uExternalOverlayFlags );
+			nStillReserved--;
 
 			if ( externalOverlay == pFocus->inputFocusWindow && pFocus == GetCurrentMouseFocus() )
 				update_touch_scaling( &frameInfo );
+		}
+
+		int nVisible = 0;
+		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
+			nVisible += extra->opacity ? 1 : 0;
+		int nDrop = nVisible - ( k_nMaxLayers - nStillReserved - frameInfo.layers.count() );
+		if ( nDrop > 0 )
+			focus_log.debugf( "Dropping %d external overlays, out of layers", nDrop );
+
+		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
+		{
+			if ( !extra->opacity || nDrop-- > 0 )
+				continue;
+
+			paint_window( pFocus, extra, extra, &frameInfo, pFocus->cursor, uExternalOverlayFlags );
 		}
 	}
 
@@ -4805,9 +4897,11 @@ static void set_wm_state( xwayland_ctx_t *ctx, Window win, uint32_t state )
 				sizeof(wmState) / sizeof(wmState[0]));
 }
 
-void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win_t* > &vecPossibleFocusWindows )
+void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > vecPossibleFocusWindows )
 {
 	xwayland_ctx_t *ctx = this;
+	// Input threads can dirty focus while this pass runs.
+	uint64_t ulFocusSerial = GetFocusSerial();
 
 	steamcompmgr_win_t *inputFocus = NULL;
 
@@ -4833,6 +4927,10 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 			{
 				ctx->focus.notificationWindow = w;
 			}
+
+			// Steam stays a focus candidate while it is an overlay for a toast or the touch keyboard.
+			if ( w == prevFocusWindow && window_is_steam( w ) && w->xwayland().a.map_state == IsViewable )
+				vecPossibleFocusWindows.push_back( w );
 		}
 
 		// The per-ctx pick only serves untagged (legacy) mangoapps.
@@ -5027,16 +5125,19 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 	if ( inputFocus == ctx->focus.focusWindow && ctx->focus.overrideWindowMouse )
 		inputFocus = ctx->focus.overrideWindowMouse;
 
-	// X routes input by stacking, and only mapped windows take part. GTK4 keeps
-	// its unmapped popups stacked above their parent, so raising over one of
-	// those just trades ConfigureNotify events with the client forever.
+	// Raising over a click-through window gains nothing and can loop.
+	auto isRouted = []( steamcompmgr_win_t *pWindow )
+	{
+		return pWindow->xwayland().a.map_state == IsViewable && !pWindow->xwayland().bEmptyInput;
+	};
+
 	size_t nWindowCount = 0;
-	steamcompmgr_win_t *pFirstMapped = nullptr;
+	steamcompmgr_win_t *pFirstRouted = nullptr;
 	for ( steamcompmgr_win_t *pWindow = ctx->list; pWindow; pWindow = pWindow->xwayland().next )
 	{
 		++nWindowCount;
-		if ( !pFirstMapped && pWindow->xwayland().a.map_state == IsViewable )
-			pFirstMapped = pWindow;
+		if ( !pFirstRouted && ( pWindow == inputFocus || isRouted( pWindow ) ) )
+			pFirstRouted = pWindow;
 	}
 
 	// Raise the mouse pick together with its menus, preserving the parent menu
@@ -5062,11 +5163,11 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 			return false;
 		};
 
-		bool bNeedsRestack = pFirstMapped != inputFocus;
+		bool bNeedsRestack = pFirstRouted != inputFocus;
 		bool bSeenBase = false;
 		for ( steamcompmgr_win_t *pWindow = ctx->list; !bNeedsRestack && pWindow; pWindow = pWindow->xwayland().next )
 		{
-			if ( pWindow->xwayland().a.map_state != IsViewable || pWindow == inputFocus )
+			if ( !isRouted( pWindow ) || pWindow == inputFocus )
 				continue;
 			if ( pWindow == mouseBaseWindow )
 				bSeenBase = true;
@@ -5088,7 +5189,7 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 			XRestackWindows( ctx->dpy, order.data(), order.size() );
 		}
 	}
-	else if ( pFirstMapped != inputFocus )
+	else if ( pFirstRouted != inputFocus )
 		inputFocus->Raise();
 
 	wlserver_lock();
@@ -5133,7 +5234,7 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 
 	XFree(children);
 
-	ctx->focus.ulCurrentFocusSerial = GetFocusSerial();
+	ctx->focus.ulCurrentFocusSerial = ulFocusSerial;
 }
 
 wlr_surface *win_surface(steamcompmgr_win_t *window)
@@ -5207,7 +5308,7 @@ steamcompmgr_xdg_determine_and_apply_focus( const std::vector< steamcompmgr_win_
 		if (window->isOverlay)
 			g_steamcompmgr_xdg_focus.overlayWindow = window.get();
 
-		if (window->isExternalOverlay)
+		if (window->isExternalOverlay && window->xdg().surface.mapped)
 			g_steamcompmgr_xdg_focus.externalOverlayWindow = window.get();
 	}
 
@@ -5277,12 +5378,36 @@ DumpFocusInfo()
 	}
 }
 
+static std::vector<steamcompmgr_win_t *>
+layer_overlays_top_down( global_focus_t *pFocus )
+{
+	std::vector<steamcompmgr_win_t *> overlays;
+
+	auto add = [&]( steamcompmgr_win_t *w )
+	{
+		if ( win_is_layer_overlay( w ) && w->xdg().surface.mapped && w->opacity )
+			overlays.push_back( w );
+	};
+	for ( auto iter = pFocus->extraExternalOverlayWindows.rbegin(); iter != pFocus->extraExternalOverlayWindows.rend(); ++iter )
+		add( *iter );
+	add( pFocus->externalOverlayWindow );
+	return overlays;
+}
+
+static bool
+steam_overlay_has_input( const global_focus_t *pFocus )
+{
+	return pFocus->overlayWindow && pFocus->inputFocusWindow == pFocus->overlayWindow;
+}
+
 static void
 determine_and_apply_focus( global_focus_t *pFocus )
 {
 	gamescope_xwayland_server_t *root_server = wlserver_get_xwayland_server(0);
 	xwayland_ctx_t *root_ctx = root_server->ctx.get();
 	global_focus_t previousLocalFocus = *pFocus;
+	// Input threads can dirty focus while this pass runs.
+	uint64_t ulFocusSerial = GetFocusSerial();
 	// Reset the pick, the rest of the focus belongs to the connector.
 	static_cast<focus_t &>( *pFocus ) = focus_t{};
 	pFocus->keyboardFocusWindow = nullptr;
@@ -5396,9 +5521,41 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		pFocus->overlayWindow = g_steamcompmgr_xdg_focus.overlayWindow;
 	}
 
-	if ( !pFocus->externalOverlayWindow )
+	// Clients aim an untagged overlay at the app we report as focused.
+	const bool bUseUntaggedOverlays = pFocus == GetCurrentFocus();
+
+	auto isOwnLayerOverlay = [&]( steamcompmgr_win_t *w )
+	{
+		return win_is_layer_overlay( w ) && pFocus->focusWindow && w->pid > 0 && w->pid == pFocus->focusWindow->pid;
+	};
+
+	if ( !pFocus->externalOverlayWindow && bUseUntaggedOverlays && !isOwnLayerOverlay( g_steamcompmgr_xdg_focus.externalOverlayWindow ) )
 	{
 		pFocus->externalOverlayWindow = g_steamcompmgr_xdg_focus.externalOverlayWindow;
+	}
+
+	pFocus->extraExternalOverlayWindows.clear();
+	if ( bUseUntaggedOverlays )
+	{
+		auto addExtraExternalOverlay = [&]( steamcompmgr_win_t *w )
+		{
+			if ( !w->isExternalOverlay || w->uMangoappMsgType != 0 || w == pFocus->externalOverlayWindow )
+				return;
+			// Unmapped windows retain their last commit.
+			if ( w->type == steamcompmgr_win_type_t::XWAYLAND && w->xwayland().a.map_state != IsViewable )
+				return;
+			if ( w->type == steamcompmgr_win_type_t::XDG && !w->xdg().surface.mapped )
+				return;
+			if ( isOwnLayerOverlay( w ) )
+				return;
+			pFocus->extraExternalOverlayWindows.push_back( w );
+		};
+		for ( steamcompmgr_win_t *w = root_ctx->list; w; w = w->xwayland().next )
+			addExtraExternalOverlay( w );
+		for ( const auto &window : g_steamcompmgr_xdg_wins )
+			addExtraExternalOverlay( window.get() );
+		std::sort( pFocus->extraExternalOverlayWindows.begin(), pFocus->extraExternalOverlayWindows.end(),
+			[]( steamcompmgr_win_t *a, steamcompmgr_win_t *b ) { return a->seq < b->seq; } );
 	}
 
 	pick_decoration_windows( pFocus );
@@ -5449,7 +5606,8 @@ determine_and_apply_focus( global_focus_t *pFocus )
 
 	// After the VR forwarder has had its say, since it clears both.
 	if ( pFocus->decorationWindows != previousLocalFocus.decorationWindows ||
-		 pFocus->overrideUnderlayWindows != previousLocalFocus.overrideUnderlayWindows )
+		 pFocus->overrideUnderlayWindows != previousLocalFocus.overrideUnderlayWindows ||
+		 pFocus->extraExternalOverlayWindows != previousLocalFocus.extraExternalOverlayWindows )
 		hasRepaintNonBasePlane = true;
 
 	// Pick cursor from our input focus window
@@ -5486,6 +5644,24 @@ determine_and_apply_focus( global_focus_t *pFocus )
 			: pFocus->focusWindow;
 	}
 
+	// Steam's touch keyboard (mode 2) types into what is beneath it.
+	if ( pFocus == GetCurrentFocus() && ( !steam_overlay_has_input( pFocus ) || pFocus->inputFocusMode == 2 ) )
+	{
+		wlserver_lock();
+		struct wlr_surface *pClicked = wlserver.clicked_overlay;
+		std::vector<steamcompmgr_win_t *> overlays = layer_overlays_top_down( pFocus );
+		auto iter = std::find_if( overlays.begin(), overlays.end(),
+			[]( steamcompmgr_win_t *w ) { return w->xdg().surface.uLayerInputFocusMode == 1; } );
+		if ( iter == overlays.end() && pClicked )
+		{
+			iter = std::find_if( overlays.begin(), overlays.end(),
+				[pClicked]( steamcompmgr_win_t *w ) { return w->xdg().surface.uLayerInputFocusMode == 2 && w->main_surface() == pClicked; } );
+		}
+		if ( iter != overlays.end() )
+			pFocus->keyboardFocusWindow = *iter;
+		wlserver_unlock();
+	}
+
 	// TODO(strategy): multi-seat on Wayland side
 	if ( pFocus == GetCurrentFocus() )
 	{
@@ -5495,19 +5671,19 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		if (pFocus->keyboardFocusWindow != previousLocalFocus.keyboardFocusWindow ||
 			pFocus->ulVirtualFocusKey   != s_ulPreviousGlobalFocusKey )
 		{
-			if ( win_surface(pFocus->inputFocusWindow)    != nullptr ||
-				 win_surface(pFocus->keyboardFocusWindow) != nullptr )
+			wlserver_lock();
+
+			if ( win_surface(pFocus->keyboardFocusWindow) != nullptr )
 			{
-				wlserver_lock();
-
-				if ( win_surface(pFocus->keyboardFocusWindow) != nullptr )
-				{
-					wlserver_keyboardfocus( pFocus->keyboardFocusWindow->main_surface() );
-					focus_log.debugf( "Setting keyboard focus to: %s (%x)", pFocus->keyboardFocusWindow->debug_name(), pFocus->keyboardFocusWindow->id() );
-				}
-
-				wlserver_unlock();
+				wlserver_keyboardfocus( pFocus->keyboardFocusWindow->main_surface() );
+				focus_log.debugf( "Setting keyboard focus to: %s (%x)", pFocus->keyboardFocusWindow->debug_name(), pFocus->keyboardFocusWindow->id() );
 			}
+			else
+			{
+				wlserver_release_layer_keyboard_focus();
+			}
+
+			wlserver_unlock();
 		}
 
 		s_ulPreviousGlobalFocusKey = pFocus->ulVirtualFocusKey;
@@ -5516,6 +5692,22 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	if ( pFocus == GetCurrentMouseFocus() )
 	{
 		static gamescope::VirtualConnectorKey_t s_ulPreviousGlobalFocusKey;
+
+		// Surface destruction clears these pointers on the Wayland thread.
+		wlserver_lock();
+		// The Steam overlay paints above layer overlays.
+		std::vector<struct wlr_surface *> pointerOverlays;
+		if ( !steam_overlay_has_input( pFocus ) )
+		{
+			for ( steamcompmgr_win_t *w : layer_overlays_top_down( pFocus ) )
+			{
+				if ( w->main_surface() )
+					pointerOverlays.push_back( w->main_surface() );
+			}
+		}
+		wlserver.steam_overlay_has_input = gamescope::VirtualConnectorIsSingleOutput() && steam_overlay_has_input( pFocus );
+		wlserver_set_pointer_overlays( std::move( pointerOverlays ) );
+		wlserver_unlock();
 
 		// Tell wlserver about our keyboard/mouse focus.
 		if ( pFocus->inputFocusWindow   != previousLocalFocus.inputFocusWindow ||
@@ -5630,6 +5822,11 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	const char *focused_keyboard_display = root_ctx->xwayland_server->get_nested_display_name();
 	const char *focused_mouse_display = root_ctx->xwayland_server->get_nested_display_name();
 
+	// Steam should keep seeing the app beneath an overlay with the keyboard.
+	steamcompmgr_win_t *pKeyboardWindowForSteam = pFocus->keyboardFocusWindow;
+	if ( win_is_layer_overlay( pKeyboardWindowForSteam ) )
+		pKeyboardWindowForSteam = pFocus->overrideWindow ? pFocus->overrideWindow : pFocus->focusWindow;
+
 	if ( pFocus->focusWindow )
 	{
 		focusedWindow = (unsigned long)pFocus->focusWindow->id();
@@ -5648,9 +5845,9 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		focused_mouse_display = get_win_display_name(pFocus->inputFocusWindow);
 	}
 
-	if ( pFocus->keyboardFocusWindow )
+	if ( pKeyboardWindowForSteam )
 	{
-		focused_keyboard_display = get_win_display_name(pFocus->keyboardFocusWindow);
+		focused_keyboard_display = get_win_display_name( pKeyboardWindowForSteam );
 	}
 
 	if ( pFocus == GetCurrentFocus() )
@@ -5749,7 +5946,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		wlserver_unlock();
 	}
 
-	pFocus->ulCurrentFocusSerial = GetFocusSerial();
+	pFocus->ulCurrentFocusSerial = ulFocusSerial;
 }
 
 static void
@@ -5977,6 +6174,11 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 	/* This needs to be here or else we lose transparency messages */
 	XSelectInput(ctx->dpy, id, PropertyChangeMask | SubstructureNotifyMask |
 		LeaveWindowMask | FocusChangeMask);
+	XShapeSelectInput(ctx->dpy, id, ShapeNotifyMask);
+	int nInputRects = 0, nOrdering = 0;
+	if (XRectangle *pInputRects = XShapeGetRectangles(ctx->dpy, id, ShapeInput, &nInputRects, &nOrdering))
+		XFree(pInputRects);
+	w->xwayland().bEmptyInput = nInputRects == 0;
 
 	XFlush(ctx->dpy);
 
@@ -6532,6 +6734,7 @@ destroy_win(xwayland_ctx_t *ctx, Window id, bool gone, bool fade)
 			pFocus->fadeWindow = nullptr;
 		std::erase_if(pFocus->overrideUnderlayWindows, [id](steamcompmgr_win_t *w) { return x11_win(w) == id; });
 		std::erase_if(pFocus->decorationWindows, [id](steamcompmgr_win_t *w) { return x11_win(w) == id; });
+		std::erase_if(pFocus->extraExternalOverlayWindows, [id](steamcompmgr_win_t *w) { return x11_win(w) == id; });
 	}
 
 #if HAVE_PIPEWIRE
@@ -6639,7 +6842,8 @@ handle_wl_surface_id(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, uint32_t surfac
 		     keyboardFocusWindow && keyboardFocusWindow->inputFocusMode == 2 )
 			keyboardFocusWindow = pCurrentFocus->focusWindow;
 
-		if ( w == keyboardFocusWindow )
+		// The focus pass won't hand the keyboard back to an overlay that still holds it.
+		if ( w == keyboardFocusWindow && !win_is_layer_overlay( pCurrentFocus->keyboardFocusWindow ) )
 			wlserver_keyboardfocus( main_surface );
 	}
 
@@ -7992,6 +8196,12 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 						pDecoration->xwayland().ctx == server->ctx.get();
 				});
 
+				std::erase_if(pFocus->extraExternalOverlayWindows, [&](steamcompmgr_win_t *pOverlay)
+				{
+					return pOverlay->type == steamcompmgr_win_type_t::XWAYLAND &&
+						pOverlay->xwayland().ctx == server->ctx.get();
+				});
+
 				if (pFocus->keyboardFocusWindow &&
 					pFocus->keyboardFocusWindow->type == steamcompmgr_win_type_t::XWAYLAND &&
 					pFocus->keyboardFocusWindow->xwayland().ctx == server->ctx.get())
@@ -8344,7 +8554,7 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 		// creating noticeable VRR flicker in the process.
 		// TODO: fix this properly for all overlays, including Steam notifications and QAM
 		// HACK: If VRR is active, prevent external overlays, i.e. mangoapp, from repainting the base plane
-		if ( ( w == pFocus->externalOverlayWindow && w->opacity != TRANSLUCENT ) &&
+		if ( ( ( w == pFocus->externalOverlayWindow || gamescope::Algorithm::Contains( pFocus->extraExternalOverlayWindows, w ) ) && w->opacity != TRANSLUCENT ) &&
 		     ( GetBackend()->GetCurrentConnector() && !GetBackend()->GetCurrentConnector()->IsVRRActive() ) )
 		{
 			hasRepaintNonBasePlane = true;
@@ -9355,6 +9565,17 @@ void xwayland_ctx_t::Dispatch()
 				{
 					handle_xfixes_selection_notify(ctx, (XFixesSelectionNotifyEvent *) &ev);
 				}
+				else if (ev.type == ctx->xshape_event + ShapeNotify)
+				{
+					XShapeEvent *pShapeEvent = (XShapeEvent *) &ev;
+					steamcompmgr_win_t *w = pShapeEvent->kind == ShapeInput ? find_win(ctx, pShapeEvent->window, false) : nullptr;
+					bool bEmptyInput = pShapeEvent->shaped && !pShapeEvent->width;
+					if (w && w->xwayland().bEmptyInput != bEmptyInput)
+					{
+						w->xwayland().bEmptyInput = bEmptyInput;
+						MakeFocusDirty();
+					}
+				}
 				break;
 		}
 		XFlush(ctx->dpy);
@@ -9890,6 +10111,7 @@ void steamcompmgr_check_xdg(bool vblank, uint64_t vblank_idx)
 				pFocus->overlayWindow = nullptr;
 			if (pFocus->externalOverlayWindow && pFocus->externalOverlayWindow->type == steamcompmgr_win_type_t::XDG)
 				pFocus->externalOverlayWindow = nullptr;
+			std::erase_if(pFocus->extraExternalOverlayWindows, [](steamcompmgr_win_t *w) { return w->type == steamcompmgr_win_type_t::XDG; });
 			if (pFocus->notificationWindow && pFocus->notificationWindow->type == steamcompmgr_win_type_t::XDG)
 				pFocus->notificationWindow = nullptr;
 			if (pFocus->overrideWindow && pFocus->overrideWindow->type == steamcompmgr_win_type_t::XDG)
@@ -11215,6 +11437,8 @@ steamcompmgr_main(int argc, char **argv)
 			// TODO: Fix properly.
 			const bool bHasOverlay = ( pPaintFocus->overlayWindow && pPaintFocus->overlayWindow->opacity ) ||
 									( pPaintFocus->externalOverlayWindow && pPaintFocus->externalOverlayWindow->opacity ) ||
+									std::any_of( pPaintFocus->extraExternalOverlayWindows.begin(), pPaintFocus->extraExternalOverlayWindows.end(),
+										[]( steamcompmgr_win_t *w ) { return w->opacity != 0; } ) ||
 									( pPaintFocus->overrideWindow  && pPaintFocus->focusWindow && !pPaintFocus->focusWindow->isSteamStreamingClient && pPaintFocus->overrideWindow->opacity );
 
 			// If we are running behind, allow tearing.
@@ -11358,6 +11582,7 @@ steamcompmgr_main(int argc, char **argv)
 		if ( bPainted )
 		{
 			GetBackend()->OnEndFrame();
+			refresh_overlay_pointer_target();
 
 			if ( hasRepaint )
 				s_ulLastContentPaintTime = get_time_in_nanos();

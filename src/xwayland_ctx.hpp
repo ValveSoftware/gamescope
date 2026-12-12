@@ -32,6 +32,8 @@ struct focus_t
 	uint32_t		inputFocusMode = 0;
 	steamcompmgr_win_t				*overlayWindow = nullptr;
 	steamcompmgr_win_t				*externalOverlayWindow = nullptr;
+	// Global focus only. Oldest first so those are dropped when layers run out.
+	std::vector<steamcompmgr_win_t*>	extraExternalOverlayWindows;
 	steamcompmgr_win_t				*notificationWindow = nullptr;
 	steamcompmgr_win_t				*overrideWindow = nullptr;
 	// Earlier overrides still mapped beneath the current one, oldest first. Global focus only.
@@ -107,7 +109,7 @@ struct xwayland_ctx_t final : public gamescope::IWaitable
 	std::optional<bool> obTouchPointerEmulation;
 
 	std::vector< steamcompmgr_win_t* > GetPossibleFocusWindows();
-	void DetermineAndApplyFocus( const std::vector< steamcompmgr_win_t* > &vecPossibleFocusWindows );
+	void DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > vecPossibleFocusWindows );
 
 	struct {
 		Atom steamAtom;

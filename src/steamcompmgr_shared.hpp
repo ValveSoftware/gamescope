@@ -56,9 +56,17 @@ struct wlserver_xdg_surface_info
 	struct wlr_xdg_surface *xdg_surface = nullptr;
 	struct wlr_layer_surface_v1 *layer_surface = nullptr;
 	steamcompmgr_win_t *win = nullptr;
-	bool bDoneConfigure = false;
+	uint32_t uLayerConfiguredWidth = 0;
+	uint32_t uLayerConfiguredHeight = 0;
 
 	std::atomic<bool> mapped = { false };
+	std::atomic<uint32_t> uLayerInputFocusMode = { 0 };
+	std::atomic<int32_t> nLayerX = { 0 };
+	std::atomic<int32_t> nLayerY = { 0 };
+	std::atomic<int32_t> nSurfaceWidth = { 0 };
+	std::atomic<int32_t> nSurfaceHeight = { 0 };
+	std::atomic<int32_t> nBufferWidth = { 0 };
+	std::atomic<int32_t> nBufferHeight = { 0 };
 
 	struct wl_list link;
 
@@ -90,6 +98,7 @@ struct steamcompmgr_xwayland_win_t
 	unsigned long	damage_sequence;
 
 	Window transientFor;
+	bool bEmptyInput;
 
 	struct wlserver_x11_surface_info surface;
 
@@ -101,7 +110,6 @@ struct steamcompmgr_xdg_win_t
 	uint32_t id;
 
 	struct wlserver_xdg_surface_info surface;
-	struct wlr_box geometry;
 };
 
 struct Rect
@@ -227,7 +235,8 @@ struct steamcompmgr_win_t {
 		if (type == steamcompmgr_win_type_t::XWAYLAND)
 			return Rect{ xwayland().a.x, xwayland().a.y, xwayland().a.width, xwayland().a.height };
 		else if (type == steamcompmgr_win_type_t::XDG)
-			return Rect{ xdg().geometry.x, xdg().geometry.y, xdg().geometry.width, xdg().geometry.height };
+			// Pointer coordinates are surface-local.
+			return Rect{ 0, 0, xdg().surface.nSurfaceWidth, xdg().surface.nSurfaceHeight };
 		else
 			return Rect{};
 	}
