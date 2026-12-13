@@ -61,6 +61,16 @@ void close_virtual_connector_key(gamescope::VirtualConnectorKey_t eKey);
 
 static LogScope openvr_log("openvr");
 
+#if HAVE_OPENVR_MOUSE_EVENT_NAMES
+static constexpr vr::EVREventType k_EVREvent_MouseEnter = vr::VREvent_MouseEnter;
+static constexpr vr::EVREventType k_EVREvent_MouseLeave = vr::VREvent_MouseLeave;
+static constexpr vr::EVREventType k_EVREvent_OverlayMouseFocusChanged = vr::VREvent_OverlayMouseFocusChanged;
+#else
+static constexpr vr::EVREventType k_EVREvent_MouseEnter = vr::VREvent_FocusEnter;
+static constexpr vr::EVREventType k_EVREvent_MouseLeave = vr::VREvent_FocusLeave;
+static constexpr vr::EVREventType k_EVREvent_OverlayMouseFocusChanged = vr::VREvent_OverlayFocusChanged;
+#endif
+
 static bool GetVulkanInstanceExtensionsRequired( std::vector< std::string > &outInstanceExtensionList );
 static bool GetVulkanDeviceExtensionsRequired( VkPhysicalDevice pPhysicalDevice, std::vector< std::string > &outDeviceExtensionList );
 
@@ -1383,7 +1393,7 @@ namespace gamescope
                     }
                     break;
                 }
-                case vr::VREvent_FocusEnter:
+                case k_EVREvent_MouseEnter:
                     {
                         if (pConnector)
                         {
@@ -1394,7 +1404,7 @@ namespace gamescope
                     }
                     break;
 
-                case vr::VREvent_FocusLeave:
+                case k_EVREvent_MouseLeave:
                     {
                         if ( g_FocusedVROverlayMouse == hOverlay )
                         {
@@ -1406,7 +1416,7 @@ namespace gamescope
                     }
                     break;
 
-                case vr::VREvent_OverlayFocusChanged:
+                case k_EVREvent_OverlayMouseFocusChanged:
                     {
                         SetMouseFocus( vrEvent.data.overlay.overlayHandle );
                     }

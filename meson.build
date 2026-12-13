@@ -58,6 +58,7 @@ stb_dep = stb_proj.get_variable('stb_dep')
 
 if get_option('enable_openvr_support')
   openvr_dep = dependency('openvr', version: '>= 2.7', required : false)
+  openvr_probe_incs = []
   if not openvr_dep.found()
     cmake = import('cmake')
     openvr_var = cmake.subproject_options()
@@ -65,15 +66,22 @@ if get_option('enable_openvr_support')
     openvr_var.set_override_option('warning_level', '0')
     openvr_proj = cmake.subproject('openvr', options : openvr_var)
     openvr_dep = openvr_proj.dependency('openvr_api')
+    openvr_probe_incs = include_directories('subprojects/openvr/headers')
   endif
+  openvr_has_mouse_event_names = cppc.has_header_symbol(
+    'openvr.h', 'vr::VREvent_MouseEnter',
+    dependencies : openvr_dep.type_name() == 'internal' ? [] : openvr_dep,
+    include_directories : openvr_probe_incs)
 else
   # null dep
   openvr_dep = dependency('', required : false)
+  openvr_has_mouse_event_names = false
 endif
 
 add_project_arguments(
   '-DHAVE_PIPEWIRE=@0@'.format(pipewire_dep.found().to_int()),
   '-DHAVE_OPENVR=@0@'.format(openvr_dep.found().to_int()),
+  '-DHAVE_OPENVR_MOUSE_EVENT_NAMES=@0@'.format(openvr_has_mouse_event_names.to_int()),
   '-DSCRIPT_DIR="@0@"'.format(prefix / data_dir / 'gamescope/scripts'),
   language: 'cpp',
 )
