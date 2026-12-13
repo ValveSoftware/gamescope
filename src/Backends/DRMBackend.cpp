@@ -385,6 +385,7 @@ namespace gamescope
 
 		void RefreshState();
 		void InitColorPipelines();
+		void ClearColorPipelines() { m_ColorPipelines.clear(); }
 
 		drmModePlane *GetModePlane() const { return m_pPlane.get(); }
 
@@ -1142,8 +1143,27 @@ static bool get_resources(struct drm_t *drm)
 	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
 		pPlane->InitColorPipelines();
 
-	for ( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC : drm->crtcs )
-		pCRTC->InitColorPipelines();
+	if ( g_bSupportsColorPipeline &&
+	     std::none_of( drm->planes.begin(), drm->planes.end(), []( std::unique_ptr< gamescope::CDRMPlane > &pPlane ){ return pPlane->GetColorPipeline() && pPlane->GetColorPipeline()->pFixedMatrix; } ) )
+	{
+		// The cap hides COLOR_ENCODING and COLOR_RANGE, so YUV only scans out through a Fixed Matrix colorop.
+		drm_log.infof( "No plane color pipeline has a Fixed Matrix, keeping the legacy color properties" );
+		if ( g_bSupportsCRTCColorPipeline && drmSetClientCap( drm->fd, DRM_CLIENT_CAP_CRTC_COLOR_PIPELINE, 0 ) != 0 )
+			drm_log.errorf_errno( "drmSetClientCap(CRTC_COLOR_PIPELINE, 0) failed" );
+		if ( drmSetClientCap( drm->fd, DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, 0 ) != 0 )
+			drm_log.errorf_errno( "drmSetClientCap(PLANE_COLOR_PIPELINE, 0) failed" );
+		g_bSupportsColorPipeline = false;
+		g_bSupportsCRTCColorPipeline = false;
+
+		for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
+			pPlane->ClearColorPipelines();
+	}
+
+	if ( g_bSupportsCRTCColorPipeline )
+	{
+		for ( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC : drm->crtcs )
+			pCRTC->InitColorPipelines();
+	}
 
 	if ( g_bSupportsCRTCColorPipeline &&
 	     std::none_of( drm->crtcs.begin(), drm->crtcs.end(), []( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC ){ return pCRTC->GetColorPipeline() != nullptr; } ) )
@@ -1155,7 +1175,14 @@ static bool get_resources(struct drm_t *drm)
 		g_bSupportsCRTCColorPipeline = false;
 	}
 
-	// Re-reads the CRTC properties the cap hid.
+	const bool bAMDPrivateColor = std::any_of( drm->planes.begin(), drm->planes.end(),
+		[]( std::unique_ptr< gamescope::CDRMPlane > &pPlane ){ return pPlane->GetProperties().AMD_PLANE_CTM.has_value() && pPlane->GetProperties().AMD_PLANE_BLEND_TF.has_value(); } );
+	drm_log.infof( "Scanout color management: %s",
+		g_bSupportsCRTCColorPipeline ? "plane and CRTC color pipelines" :
+		g_bSupportsColorPipeline ? "plane color pipelines" :
+		bAMDPrivateColor ? "AMD private plane properties" : "none" );
+
+	// Re-reads the properties the caps hid.
 	return refresh_state( drm );
 }
 
@@ -2984,7 +3011,9 @@ namespace gamescope
 			m_Props.AMD_PLANE_LUT3D          = CDRMAtomicProperty::Instantiate( "AMD_PLANE_LUT3D",          this, *rawProperties );
 			m_Props.AMD_PLANE_BLEND_TF       = CDRMAtomicProperty::Instantiate( "AMD_PLANE_BLEND_TF",       this, *rawProperties );
 			m_Props.AMD_PLANE_BLEND_LUT      = CDRMAtomicProperty::Instantiate( "AMD_PLANE_BLEND_LUT",      this, *rawProperties );
-			m_Props.COLOR_PIPELINE           = CDRMAtomicProperty::Instantiate( "COLOR_PIPELINE",           this, *rawProperties );
+			// Hidden once the cap is dropped, but still writable, which is what resets an inherited pipeline.
+			if ( auto oColorPipeline = CDRMAtomicProperty::Instantiate( "COLOR_PIPELINE", this, *rawProperties ) )
+				m_Props.COLOR_PIPELINE = oColorPipeline;
 		}
 
 		ForEachColorOp( []( CDRMColorOp &colorOp ){ colorOp.RefreshState(); } );
@@ -4071,7 +4100,8 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 					}
 				}
 
-				bColorOpsChanged |= drm_property_changed( pPlane->GetProperties().COLOR_PIPELINE );
+				// A modeset resets every pipeline ahead of liftoff's tests, so this one is untested even if unchanged.
+				bColorOpsChanged |= needs_modeset || drm_property_changed( pPlane->GetProperties().COLOR_PIPELINE );
 				for ( std::unique_ptr<gamescope::CDRMColorOp> &pColorOp : p->ops )
 				{
 					for ( std::optional<gamescope::CDRMAtomicProperty> &oProperty : pColorOp->GetProperties() )
@@ -4458,6 +4488,12 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
 
 			if ( drm->pCRTC->GetProperties().CTM )
 				drm->pCRTC->GetProperties().CTM->SetPendingValue( drm->req, 0, true );
+
+			for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
+			{
+				if ( pPlane->GetProperties().COLOR_PIPELINE )
+					pPlane->GetProperties().COLOR_PIPELINE->SetPendingValue( drm->req, 0, true );
+			}
 
 			if ( drm->pCRTC->GetProperties().VRR_ENABLED )
 				drm->pCRTC->GetProperties().VRR_ENABLED->SetPendingValue( drm->req, bVRREnabled, true );
