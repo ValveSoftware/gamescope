@@ -2526,8 +2526,9 @@ void MouseCursor::updateCursorFeedback( bool bForce )
 	XChangeProperty(m_ctx->dpy, m_ctx->root, m_ctx->atoms.gamescopeCursorVisibleFeedback, XA_CARDINAL, 32, PropModeReplace,
 		(unsigned char *)&value, 1 );
 
+	XFlush(m_ctx->dpy);
+
 	m_bCursorVisibleFeedback = bVisible;
-	m_needs_server_flush = true;
 }
 
 static void
@@ -11711,15 +11712,7 @@ steamcompmgr_main(int argc, char **argv)
 		update_limiter_atoms(root_ctx, false, &flush_root);
 
 		if (GetCurrentFocus() && GetCurrentFocus()->cursor)
-		{
 			GetCurrentFocus()->cursor->checkSuspension();
-
-			if (GetCurrentFocus()->cursor->needs_server_flush())
-			{
-				flush_root = true;
-				GetCurrentFocus()->cursor->inform_flush();
-			}
-		}
 
 		if (flush_root)
 		{
