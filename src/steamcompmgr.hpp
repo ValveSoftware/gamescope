@@ -94,9 +94,6 @@ public:
 
 	xwayland_ctx_t *getCtx() const { return m_ctx; }
 
-	bool needs_server_flush() const { return m_needs_server_flush; }
-	void inform_flush() { m_needs_server_flush = false; }
-
 	void GetDesiredSize( int& nWidth, int &nHeight );
 
 	void checkSuspension();
@@ -122,7 +119,6 @@ private:
 	xwayland_ctx_t *m_ctx;
 
 	bool m_bCursorVisibleFeedback = false;
-	bool m_needs_server_flush = false;
 };
 
 extern std::vector< wlr_surface * > wayland_surfaces_deleted;
