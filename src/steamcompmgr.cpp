@@ -1951,6 +1951,12 @@ window_last_done_commit_id( steamcompmgr_win_t *w )
 	return pCommit->commitID;
 }
 
+static bool
+external_overlay_ready( steamcompmgr_win_t *w )
+{
+	return w->opacity && window_has_commits( w );
+}
+
 // For Steam, etc.
 static bool
 window_wants_no_focus_when_mouse_hidden( steamcompmgr_win_t *w )
@@ -3537,14 +3543,14 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 
 		int nVisible = 0;
 		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
-			nVisible += extra->opacity ? 1 : 0;
+			nVisible += external_overlay_ready( extra ) ? 1 : 0;
 		int nDrop = nVisible - ( k_nMaxLayers - nStillReserved - frameInfo.layers.count() );
 		if ( nDrop > 0 )
 			focus_log.debugf( "Dropping %d external overlays, out of layers", nDrop );
 
 		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
 		{
-			if ( !extra->opacity || nDrop-- > 0 )
+			if ( !external_overlay_ready( extra ) || nDrop-- > 0 )
 				continue;
 
 			paint_window( pFocus, extra, extra, &frameInfo, pFocus->cursor, uExternalOverlayFlags );
