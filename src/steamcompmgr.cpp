@@ -5003,6 +5003,38 @@ static void set_wm_state( xwayland_ctx_t *ctx, Window win, uint32_t state )
 				sizeof(wmState) / sizeof(wmState[0]));
 }
 
+static Bool match_our_property_notify( Display *dpy, XEvent *ev, XPointer arg )
+{
+	xwayland_ctx_t *ctx = reinterpret_cast<xwayland_ctx_t *>( arg );
+	return ev->type == PropertyNotify &&
+		   ev->xproperty.window == ctx->ourWindow &&
+		   ev->xproperty.atom == ctx->atoms.wm_take_focus;
+}
+
+static Time get_server_time( xwayland_ctx_t *ctx )
+{
+	XChangeProperty( ctx->dpy, ctx->ourWindow, ctx->atoms.wm_take_focus, XA_ATOM, 32,
+					 PropModeReplace, nullptr, 0 );
+	XEvent ev;
+	XIfEvent( ctx->dpy, &ev, match_our_property_notify, reinterpret_cast<XPointer>( ctx ) );
+	return ev.xproperty.time;
+}
+
+static void send_wm_take_focus( xwayland_ctx_t *ctx, steamcompmgr_win_t *w )
+{
+	if ( !w || w->xwayland().a.override_redirect || !w->supportsTakeFocus )
+		return;
+
+	XEvent event = {0};
+	event.xclient.type = ClientMessage;
+	event.xclient.window = w->xwayland().id;
+	event.xclient.message_type = ctx->atoms.wm_protocols;
+	event.xclient.format = 32;
+	event.xclient.data.l[0] = ctx->atoms.wm_take_focus;
+	event.xclient.data.l[1] = get_server_time( ctx );
+	XSendEvent( ctx->dpy, w->xwayland().id, False, NoEventMask, &event );
+}
+
 void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > vecPossibleFocusWindows )
 {
 	xwayland_ctx_t *ctx = this;
@@ -5199,6 +5231,10 @@ void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > 
 			Window activeWindow = keyboardFocusWin->xwayland().id;
 			XChangeProperty(ctx->dpy, ctx->root, ctx->atoms.netActiveWindowAtom,
 							XA_WINDOW, 32, PropModeReplace, (unsigned char *)&activeWindow, 1);
+
+			if ( keyboardFocusWindow == keyboardFocusWin->xwayland().id &&
+				 ctx->currentKeyboardFocusWindow != keyboardFocusWindow )
+				send_wm_take_focus( ctx, keyboardFocusWin );
 		}
 
 		if ( ctx->focus.inputFocusWindow != inputFocus ||
@@ -6223,6 +6259,27 @@ get_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w)
 }
 
 static void
+get_wm_protocols( xwayland_ctx_t *ctx, steamcompmgr_win_t *w )
+{
+	w->supportsTakeFocus = false;
+
+	Atom *protocols = nullptr;
+	int count = 0;
+	if ( XGetWMProtocols( ctx->dpy, w->xwayland().id, &protocols, &count ) && protocols )
+	{
+		for ( int i = 0; i < count; i++ )
+		{
+			if ( protocols[i] == ctx->atoms.wm_take_focus )
+			{
+				w->supportsTakeFocus = true;
+				break;
+			}
+		}
+		XFree( protocols );
+	}
+}
+
+static void
 get_win_icon(xwayland_ctx_t* ctx, steamcompmgr_win_t* w)
 {
 	w->icon = std::make_shared<std::vector<uint32_t>>();
@@ -6347,6 +6404,8 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 	get_size_hints(ctx, w);
 
 	get_net_wm_state(ctx, w);
+
+	get_wm_protocols(ctx, w);
 
 	XWMHints *wmHints = XGetWMHints( ctx->dpy, w->xwayland().id );
 
@@ -7842,6 +7901,12 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 			MakeFocusDirty();
 		}
 	}
+	if (ev->atom == ctx->atoms.wm_protocols)
+	{
+		steamcompmgr_win_t *w = find_win(ctx, ev->window);
+		if (w)
+			get_wm_protocols(ctx, w);
+	}
 	if (ev->atom == XA_WM_NAME || ev->atom == ctx->atoms.netWMNameAtom)
 	{
 		steamcompmgr_win_t *w = find_win(ctx, ev->window);
@@ -8591,6 +8656,7 @@ register_cm(xwayland_ctx_t *ctx)
 					XA_ATOM, 32, PropModeAppend, (unsigned char *)supportedAtoms,
 					sizeof(supportedAtoms) / sizeof(supportedAtoms[0]));
 
+	XSelectInput( ctx->dpy, w, PropertyChangeMask );
 	XSetSelectionOwner(ctx->dpy, a, w, 0);
 
 	ctx->ourWindow = w;
@@ -10050,6 +10116,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 
 	ctx->atoms.wm_protocols = XInternAtom(ctx->dpy, "WM_PROTOCOLS", false);
 	ctx->atoms.wm_delete_window = XInternAtom(ctx->dpy, "WM_DELETE_WINDOW", false);
+	ctx->atoms.wm_take_focus = XInternAtom(ctx->dpy, "WM_TAKE_FOCUS", false);
 
 	ctx->root_width = DisplayWidth(ctx->dpy, ctx->scr);
 	ctx->root_height = DisplayHeight(ctx->dpy, ctx->scr);

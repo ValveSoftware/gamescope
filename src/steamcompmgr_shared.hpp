@@ -163,6 +163,7 @@ struct steamcompmgr_win_t {
 	bool skipTaskbar = false; 
 	bool skipPager = false;
 	bool isMaximized = false;
+	bool supportsTakeFocus = false;
 	unsigned int requestedWidth = 0;
 	unsigned int requestedHeight = 0;
 	unsigned int restoreWidth = 0;
