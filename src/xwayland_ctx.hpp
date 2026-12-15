@@ -97,6 +97,8 @@ struct xwayland_ctx_t final : public gamescope::IWaitable
 	Window 			currentKeyboardFocusWindow;
 	Window			focusControlWindow;
 	Window			activeWindow = None;
+	Window			pendingReactivateWindow = None;
+	uint64_t		pendingReactivateTimeNs = 0;
 
 	std::unique_ptr<MouseCursor> cursor;
 
