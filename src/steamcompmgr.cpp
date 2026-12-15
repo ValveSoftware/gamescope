@@ -4460,6 +4460,19 @@ win_maybe_a_dropdown( steamcompmgr_win_t *w )
 }
 
 static bool
+win_is_click_through( steamcompmgr_win_t *w )
+{
+	if ( w->type != steamcompmgr_win_type_t::XWAYLAND )
+		return false;
+
+	if ( w->xwayland().bEmptyInput )
+		return true;
+
+	const uint32_t uClickThroughStyle = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+	return w->hasHwndStyleEx && ( w->hwndStyleEx & uClickThroughStyle ) == uClickThroughStyle;
+}
+
+static bool
 win_is_disabled( steamcompmgr_win_t *w )
 {
 	if ( !w->hasHwndStyle )
@@ -4495,6 +4508,9 @@ is_focus_priority_greater( steamcompmgr_win_t *a, steamcompmgr_win_t *b )
 	// If the window is 1x1 then prefer anything else we have.
 	if ( win_is_useless( a ) != win_is_useless( b ) )
 		return !win_is_useless( a );
+
+	if ( win_is_click_through( a ) != win_is_click_through( b ) )
+		return !win_is_click_through( a );
 
 	if ( win_maybe_a_dropdown( a ) != win_maybe_a_dropdown( b ) )
 		return !win_maybe_a_dropdown( a );
@@ -4567,7 +4583,7 @@ static bool is_good_override_candidate( steamcompmgr_win_t *override, steamcompm
 
 	// Non-interactive same-app helpers get painted as decorations instead.
 	// Other same-app cross-process popups still need the override's input path.
-	if ( is_same_app_override_decoration( override, focus ) )
+	if ( is_same_app_override_decoration( override, focus ) || win_is_click_through( override ) )
 		return false;
 
 	if ( override->pid != focus->pid && !windows_share_app( override, focus ) )
@@ -4808,7 +4824,7 @@ found:;
 				bool is_dropdown = maybe ? win_maybe_a_dropdown( candidate ) : win_is_override_redirect( candidate );
 				if ( ( !override_focus || candidate != override_focus ) && candidate != focus &&
 					( ( !override_focus && candidate->xwayland().transientFor == focus->xwayland().id ) || ( override_focus && candidate->xwayland().transientFor == override_focus->xwayland().id ) ) &&
-					 is_dropdown)
+					 is_dropdown && !win_is_click_through( candidate ) )
 				{
 					bFoundTransient = true;
 					override_focus = candidate;
@@ -4838,7 +4854,8 @@ found:;
 					if ( candidate->type != steamcompmgr_win_type_t::XWAYLAND )
 						continue;
 
-					if ( candidate != focus && candidate->xwayland().transientFor == focus->xwayland().id && !win_maybe_a_dropdown( candidate ) )
+					if ( candidate != focus && candidate->xwayland().transientFor == focus->xwayland().id &&
+						!win_maybe_a_dropdown( candidate ) && !win_is_click_through( candidate ) )
 					{
 						bFoundTransient = true;
 						focus = candidate;
@@ -5535,9 +5552,10 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		if ( focusable_window->type != steamcompmgr_win_type_t::XWAYLAND )
 			continue;
 
-		// Exclude windows that are useless (1x1), skip taskbar + pager or override redirect windows
+		// Exclude windows that are useless (1x1), click-through, skip taskbar + pager or override redirect windows
 		// from the reported focusable windows to Steam.
 		if ( win_is_useless( focusable_window ) ||
+			win_is_click_through( focusable_window ) ||
 			win_skip_and_not_fullscreen( focusable_window ) ||
 			focusable_window->xwayland().a.override_redirect )
 			continue;
@@ -6351,6 +6369,9 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 	}
 
 	get_win_type( ctx, w );
+
+	w->hwndStyle = get_prop( ctx, w->xwayland().id, ctx->atoms.wineHwndStyle, 0, &w->hasHwndStyle );
+	w->hwndStyleEx = get_prop( ctx, w->xwayland().id, ctx->atoms.wineHwndStyleEx, 0, &w->hasHwndStyleEx );
 
 	w->xwayland().damage_sequence = 0;
 	w->xwayland().map_sequence = sequence;
