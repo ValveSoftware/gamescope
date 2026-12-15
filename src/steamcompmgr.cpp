@@ -6654,6 +6654,9 @@ restack_win(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, Window new_above)
 static void
 configure_win(xwayland_ctx_t *ctx, XConfigureEvent *ce)
 {
+	if ( ce->send_event )
+		return;
+
 	steamcompmgr_win_t		    *w = find_win(ctx, ce->window);
 
 	if (!w || w->xwayland().id != ce->window)
@@ -6762,6 +6765,55 @@ static void configure_request(xwayland_ctx_t *ctx, XConfigureRequestEvent *confi
 	}
 
 	XConfigureWindow( ctx->dpy, configureRequest->window, configureRequest->value_mask, &changes );
+
+	if ( w && !w->xwayland().a.override_redirect )
+	{
+		const unsigned long mask = configureRequest->value_mask;
+		bool bSameX = !( mask & CWX ) || changes.x == w->xwayland().a.x;
+		bool bSameY = !( mask & CWY ) || changes.y == w->xwayland().a.y;
+		bool bSameW = !( mask & CWWidth ) || changes.width == w->xwayland().a.width;
+		bool bSameH = !( mask & CWHeight ) || changes.height == w->xwayland().a.height;
+		bool bSameBorder = !( mask & CWBorderWidth ) || changes.border_width == w->xwayland().a.border_width;
+		bool bSameStack = false;
+		if ( !( mask & CWStackMode ) )
+		{
+			bSameStack = true;
+		}
+		else if ( !( mask & CWSibling ) )
+		{
+			bSameStack = ( changes.stack_mode == Above && ctx->list == w ) ||
+						 ( changes.stack_mode == Below && w->xwayland().next == nullptr );
+		}
+		else
+		{
+			if ( changes.stack_mode == Above && w->xwayland().next && w->xwayland().next->xwayland().id == changes.sibling )
+				bSameStack = true;
+			else if ( changes.stack_mode == Below )
+			{
+				steamcompmgr_win_t *sibling = find_win( ctx, changes.sibling, false );
+				if ( sibling && sibling->xwayland().next == w )
+					bSameStack = true;
+			}
+		}
+
+		// ICCCM 4.1.5: X does not emit ConfigureNotify for a no-op ConfigureWindow,
+		// so send a synthetic one or clients like Wine stay stuck waiting on the serial.
+		if ( bSameX && bSameY && bSameW && bSameH && bSameBorder && bSameStack )
+		{
+			XEvent ev = {0};
+			ev.xconfigure.type = ConfigureNotify;
+			ev.xconfigure.event = w->xwayland().id;
+			ev.xconfigure.window = w->xwayland().id;
+			ev.xconfigure.x = w->xwayland().a.x;
+			ev.xconfigure.y = w->xwayland().a.y;
+			ev.xconfigure.width = w->xwayland().a.width;
+			ev.xconfigure.height = w->xwayland().a.height;
+			ev.xconfigure.border_width = w->xwayland().a.border_width;
+			ev.xconfigure.above = w->xwayland().next ? w->xwayland().next->xwayland().id : None;
+			ev.xconfigure.override_redirect = False;
+			XSendEvent( ctx->dpy, w->xwayland().id, False, StructureNotifyMask, &ev );
+		}
+	}
 }
 
 static void circulate_request( xwayland_ctx_t *ctx, XCirculateRequestEvent *circulateRequest )
