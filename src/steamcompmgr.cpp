@@ -5231,6 +5231,7 @@ void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > 
 			Window activeWindow = keyboardFocusWin->xwayland().id;
 			XChangeProperty(ctx->dpy, ctx->root, ctx->atoms.netActiveWindowAtom,
 							XA_WINDOW, 32, PropModeReplace, (unsigned char *)&activeWindow, 1);
+			ctx->activeWindow = activeWindow;
 
 			if ( keyboardFocusWindow == keyboardFocusWin->xwayland().id &&
 				 ctx->currentKeyboardFocusWindow != keyboardFocusWindow )
@@ -6468,6 +6469,9 @@ unmap_win(xwayland_ctx_t *ctx, Window id, bool fade)
 
 	MakeFocusDirty();
 
+	if ( ctx->activeWindow == id )
+		ctx->activeWindow = None;
+
 	finish_unmap_win(ctx, w);
 	set_wm_state( ctx, w->xwayland().id, ICCCM_WITHDRAWN_STATE );
 }
@@ -6935,6 +6939,8 @@ destroy_win(xwayland_ctx_t *ctx, Window id, bool gone, bool fade)
 		ctx->focus.overrideWindowMouse = nullptr;
 	if (ctx->currentKeyboardFocusWindow == id && gone)
 		ctx->currentKeyboardFocusWindow = None;
+	if (ctx->activeWindow == id && gone)
+		ctx->activeWindow = None;
 
 	for ( auto &iter : g_VirtualConnectorFocuses )
 	{
@@ -7242,6 +7248,11 @@ handle_client_message(xwayland_ctx_t *ctx, XClientMessageEvent *ev)
 		else if ( ev->message_type == ctx->atoms.netActiveWindowAtom )
 		{
 			w->Raise();
+			if ( ctx->activeWindow != None )
+			{
+				XChangeProperty( ctx->dpy, ctx->root, ctx->atoms.netActiveWindowAtom,
+								 XA_WINDOW, 32, PropModeReplace, (unsigned char *)&ctx->activeWindow, 1 );
+			}
 		}
 		else if ( ev->message_type == ctx->atoms.netWMStateAtom )
 		{
