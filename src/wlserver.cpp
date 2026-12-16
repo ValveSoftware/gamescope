@@ -887,7 +887,16 @@ void gamescope_xwayland_server_t::destroy_content_override( struct wlserver_cont
 	{
 		wlserver_wl_surface_info *wl_surface_info = get_wl_surface_info( co->surface );
 		if ( wl_surface_info )
-			wl_surface_info->x11_surface = nullptr;
+		{
+			wlserver_x11_surface_info *x11_surface = wl_surface_info->x11_surface;
+			if ( x11_surface && x11_surface->xwayland_server == co->server && x11_surface->x11_id == co->x11_window )
+			{
+				if ( x11_surface->override_surface == co->surface )
+					x11_surface->override_surface = nullptr;
+				if ( x11_surface->main_surface != co->surface )
+					wl_surface_info->x11_surface = nullptr;
+			}
+		}
 	}
 
 	if ( co->gamescope_swapchain )
@@ -903,12 +912,12 @@ void gamescope_xwayland_server_t::destroy_content_override( struct wlserver_x11_
 #ifdef GAMESCOPE_SWAPCHAIN_DEBUG
 	wl_log.infof( "destroy_content_override LOOKUP: x11_surface: %p x11_window: 0x%x surf: %p", x11_surface, x11_surface->x11_id, surf );
 #endif
+	if ( x11_surface->override_surface == surf )
+		x11_surface->override_surface = nullptr;
+
 	auto iter = content_overrides.find( x11_surface->x11_id );
 	if (iter == content_overrides.end())
 		return;
-
-	if ( x11_surface->override_surface == surf )
-		x11_surface->override_surface = nullptr;
 
 	struct wlserver_content_override *co = iter->second;
 
@@ -916,9 +925,11 @@ void gamescope_xwayland_server_t::destroy_content_override( struct wlserver_x11_
 	wl_log.infof( "destroy_content_override LOOKUP FOUND: x11_surface: %p x11_window: 0x%x surf: %p co: %p co->surface: %p", x11_surface, x11_surface->x11_id, surf, co, co->surface );
 #endif
 
-	co->gamescope_swapchain = nullptr;
 	if (co->surface == surf)
+	{
+		co->gamescope_swapchain = nullptr;
 		destroy_content_override(iter->second);
+	}
 }
 
 void gamescope_xwayland_server_t::clear_content_override_swapchain( struct wl_resource *gamescope_swapchain_resource )
@@ -4438,12 +4449,19 @@ static void wlserver_x11_surface_info_set_wlr( struct wlserver_x11_surface_info 
 	}
 
 	wlserver_wl_surface_info *wl_surf_info = get_wl_surface_info(wlr_surf);
+	if ( wl_surf_info->x11_surface && wl_surf_info->x11_surface != surf )
+	{
+		if ( wl_surf_info->x11_surface->override_surface == wlr_surf )
+			wl_surf_info->x11_surface->override_surface = nullptr;
+		if ( wl_surf_info->x11_surface->main_surface == wlr_surf )
+			wl_surf_info->x11_surface->main_surface = nullptr;
+	}
 	if (override)
 	{
-		if ( surf->override_surface )
+		if ( surf->override_surface && surf->override_surface != wlr_surf )
 		{
 			wlserver_wl_surface_info *wl_info = get_wl_surface_info(surf->override_surface);
-			if (wl_info)
+			if ( wl_info && wl_info->x11_surface == surf && surf->main_surface != surf->override_surface )
 				wl_info->x11_surface = nullptr;
 		}
 
@@ -4451,10 +4469,10 @@ static void wlserver_x11_surface_info_set_wlr( struct wlserver_x11_surface_info 
 	}
 	else
 	{
-		if ( surf->main_surface )
+		if ( surf->main_surface && surf->main_surface != wlr_surf )
 		{
 			wlserver_wl_surface_info *wl_info = get_wl_surface_info(surf->main_surface);
-			if (wl_info)
+			if ( wl_info && wl_info->x11_surface == surf && surf->override_surface != surf->main_surface )
 				wl_info->x11_surface = nullptr;
 		}
 
@@ -4569,21 +4587,23 @@ void wlserver_x11_surface_info_finish( struct wlserver_x11_surface_info *surf )
 {
 	assert( wlserver_is_lock_held() );
 
-	if (surf->main_surface)
+	struct wlr_surface *main_surface = surf->main_surface;
+	if (main_surface)
 	{
-		surf->xwayland_server->destroy_content_override( surf, surf->main_surface );
+		surf->xwayland_server->destroy_content_override( surf, main_surface );
 
-		wlserver_wl_surface_info *wl_info = get_wl_surface_info(surf->main_surface);
-		if (wl_info)
+		wlserver_wl_surface_info *wl_info = get_wl_surface_info(main_surface);
+		if (wl_info && wl_info->x11_surface == surf)
 			wl_info->x11_surface = nullptr;
 	}
 
-	if (surf->override_surface)
+	struct wlr_surface *override_surface = surf->override_surface;
+	if (override_surface)
 	{
-		surf->xwayland_server->destroy_content_override( surf, surf->override_surface );
+		surf->xwayland_server->destroy_content_override( surf, override_surface );
 
-		wlserver_wl_surface_info *wl_info = get_wl_surface_info(surf->override_surface);
-		if (wl_info)
+		wlserver_wl_surface_info *wl_info = get_wl_surface_info(override_surface);
+		if (wl_info && wl_info->x11_surface == surf)
 			wl_info->x11_surface = nullptr;
 	}
 

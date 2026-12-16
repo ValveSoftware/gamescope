@@ -2969,7 +2969,7 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 		if ( rootSurface )
 		{
 			wlserver_lock();
-			if ( w->type != steamcompmgr_win_type_t::XDG || rootSurface == w->main_surface() )
+			if ( rootSurface == w->main_surface() || rootSurface == w->override_surface() )
 			{
 				static bool s_bWarnedAboutBelowSubsurfaces = false;
 				if ( !s_bWarnedAboutBelowSubsurfaces && !wl_list_empty( &rootSurface->current.subsurfaces_below ) )
@@ -6483,6 +6483,9 @@ get_win_pid(xwayland_ctx_t *ctx, Window id)
 static void
 add_win(xwayland_ctx_t *ctx, Window id, Window prev, unsigned long sequence)
 {
+	if ( find_win( ctx, id, false ) )
+		return;
+
 	steamcompmgr_win_t				*new_win = new steamcompmgr_win_t{};
 	steamcompmgr_win_t				**p;
 
@@ -7389,8 +7392,7 @@ static constexpr uint64_t k_ulVRRScheduleFudge = 200'000; // 0.2ms
 static void
 steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 {
-	wlr_surface *current_surface = w->current_surface();
-	if ( current_surface && w->unlockedForFrameCallback && w->receivedDoneCommit )
+	if ( w->unlockedForFrameCallback && w->receivedDoneCommit && w->current_surface() )
 	{
 		// TODO: Look into making this _RAW
 		// wlroots, seems to just use normal MONOTONIC
@@ -7398,7 +7400,6 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 
-		wlr_surface *main_surface = w->main_surface();
 		w->unlockedForFrameCallback = false;
 		w->receivedDoneCommit = false;
 
@@ -7410,6 +7411,9 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 
 		// Acknowledge commit once.
 		wlserver_lock();
+
+		wlr_surface *current_surface = w->current_surface();
+		wlr_surface *main_surface = w->main_surface();
 
 		if ( main_surface != nullptr )
 		{
