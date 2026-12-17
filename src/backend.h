@@ -15,10 +15,18 @@
 #include <memory>
 #include <optional>
 #include <atomic>
+#include <mutex>
 #include <variant>
 #include <any>
 
-struct wlr_buffer;
+#include <Lilypad/Core/Types.h>
+#include <Lilypad/Utils/Rc.h>
+
+namespace lilypad
+{
+    class WlBuffer;
+}
+
 struct wlr_dmabuf_attributes;
 
 struct FrameInfo_t;
@@ -280,7 +288,7 @@ namespace gamescope
     class IBackendFb : public RcObjectOverridable
     {
     public:
-        virtual void SetBuffer( wlr_buffer *pClientBuffer ) = 0;
+        virtual void SetBuffer( lilypad::WlBuffer *pClientBuffer ) = 0;
         virtual void SetReleasePoint( std::shared_ptr<CReleaseTimelinePoint> pReleasePoint ) = 0;
 
         virtual IBackendFb *EnsureImported() = 0;
@@ -301,13 +309,15 @@ namespace gamescope
         uint32_t AddRef() override;
         uint32_t Release() override;
 
-        void SetBuffer( wlr_buffer *pClientBuffer ) override;
+        void SetBuffer( lilypad::WlBuffer *pClientBuffer ) override;
         void SetReleasePoint( std::shared_ptr<CReleaseTimelinePoint> pReleasePoint ) override;
 
         virtual IBackendFb *EnsureImported() override { return this; };
 
     private:
-        wlr_buffer *m_pClientBuffer = nullptr;
+        std::mutex m_mutBufferLock;
+        lilypad::PrivateRc<lilypad::WlBuffer> m_pClientBuffer;
+        lilypad::Rc<lilypad::WlBuffer> m_pClientBufferLock;
         std::shared_ptr<CReleaseTimelinePoint> m_pReleasePoint;
     };
 

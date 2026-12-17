@@ -4,9 +4,7 @@
 #include "convar.h"
 #include "wlserver.hpp"
 
-#include "wlr_begin.hpp"
-#include <wlr/types/wlr_buffer.h>
-#include "wlr_end.hpp"
+#include <Lilypad/Wayland/Core/wl_buffer.h>
 
 extern void sleep_until_nanos(uint64_t nanos);
 extern bool env_to_bool(const char *env);
@@ -69,22 +67,17 @@ namespace gamescope
     // CBaseBackendFb
     /////////////////
 
-    CBaseBackendFb::CBaseBackendFb()
-    {
-    }
+    CBaseBackendFb::CBaseBackendFb() = default;
 
-    CBaseBackendFb::~CBaseBackendFb()
-    {
-        // I do not own the client buffer, but I released that in Release.
-        //assert( !HasLiveReferences() );
-    }
+    CBaseBackendFb::~CBaseBackendFb() = default;
 
     uint32_t CBaseBackendFb::AddRef()
     {
+        std::lock_guard<std::mutex> lock( m_mutBufferLock );
         uint32_t uRefCount = RcObjectOverridable::AddRef();
-        if ( !uRefCount && m_pClientBuffer )
+        if ( !uRefCount && m_pClientBuffer && !m_pReleasePoint )
         {
-            wlserver_emit_and_wait( [pClientBuffer = m_pClientBuffer] { wlr_buffer_lock( pClientBuffer ); } );
+            m_pClientBufferLock = m_pClientBuffer.get();
         }
 
         return uRefCount;
@@ -93,45 +86,66 @@ namespace gamescope
     {
         // The last public ref drops the private one it took, which can delete this.
         PrivateRc<CBaseBackendFb> pThis = this;
-        uint32_t uRefCount = RcObjectOverridable::Release();
-        if ( !uRefCount )
+        lilypad::Rc<lilypad::WlBuffer> pDroppedLock;
+        std::shared_ptr<CReleaseTimelinePoint> pDroppedRelease;
+        uint32_t uRefCount = 0;
         {
-            m_pReleasePoint = nullptr;
-            if ( m_pClientBuffer )
+            std::lock_guard<std::mutex> lock( m_mutBufferLock );
+            uRefCount = RcObjectOverridable::Release();
+            if ( !uRefCount )
             {
-                wlserver_emit( [pClientBuffer = m_pClientBuffer] { wlr_buffer_unlock( pClientBuffer ); } );
+                pDroppedRelease = std::move( m_pReleasePoint );
+                pDroppedLock = std::move( m_pClientBufferLock );
             }
         }
 
         return uRefCount;
     }
 
-    void CBaseBackendFb::SetBuffer( wlr_buffer *pClientBuffer )
+    void CBaseBackendFb::SetBuffer( lilypad::WlBuffer *pClientBuffer )
     {
-        if ( m_pClientBuffer == pClientBuffer )
-            return;
-            
-        assert( m_pClientBuffer == nullptr );
-        m_pClientBuffer = pClientBuffer;
-        if ( GetRefCount() )
+        lilypad::Rc<lilypad::WlBuffer> pOldLock;
+        std::shared_ptr<CReleaseTimelinePoint> pOldRelease;
         {
-            wlserver_emit_and_wait( [pClientBuffer = m_pClientBuffer] { wlr_buffer_lock( pClientBuffer ); } );
-        }
+            std::lock_guard<std::mutex> lock( m_mutBufferLock );
+            if ( m_pClientBuffer.get() == pClientBuffer )
+            {
+                pOldRelease = std::move( m_pReleasePoint );
+                if ( GetRefCount() && m_pClientBuffer && !m_pClientBufferLock )
+                    m_pClientBufferLock = m_pClientBuffer.get();
+                return;
+            }
 
-        m_pReleasePoint = nullptr;
+            assert( m_pClientBuffer == nullptr );
+            m_pClientBuffer = pClientBuffer;
+            if ( GetRefCount() && m_pClientBuffer )
+            {
+                pOldLock = std::move( m_pClientBufferLock );
+                m_pClientBufferLock = m_pClientBuffer.get();
+            }
+
+            pOldRelease = std::move( m_pReleasePoint );
+        }
     }
 
     void CBaseBackendFb::SetReleasePoint( std::shared_ptr<CReleaseTimelinePoint> pReleasePoint )
     {
-        if ( m_pReleasePoint == pReleasePoint )
-            return;
-
-        m_pReleasePoint = pReleasePoint;
-
-        if ( m_pClientBuffer && GetRefCount() )
+        lilypad::Rc<lilypad::WlBuffer> pOldLock;
+        lilypad::PrivateRc<lilypad::WlBuffer> pOldBuffer;
+        std::shared_ptr<CReleaseTimelinePoint> pOldRelease;
         {
-            wlserver_emit( [pClientBuffer = m_pClientBuffer] { wlr_buffer_unlock( pClientBuffer ); } );
-            m_pClientBuffer = nullptr;
+            std::lock_guard<std::mutex> lock( m_mutBufferLock );
+            if ( m_pReleasePoint == pReleasePoint )
+                return;
+
+            pOldRelease = std::move( m_pReleasePoint );
+            m_pReleasePoint = std::move( pReleasePoint );
+
+            if ( m_pReleasePoint && m_pClientBuffer )
+            {
+                pOldLock = std::move( m_pClientBufferLock );
+                pOldBuffer = std::move( m_pClientBuffer );
+            }
         }
     }
 

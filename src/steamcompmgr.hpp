@@ -1,8 +1,6 @@
 #include <stdint.h>
 
 #include "wlr_begin.hpp"
-#include <wlr/types/wlr_buffer.h>
-#include <wlr/render/wlr_texture.h>
 #include <wlr/render/dmabuf.h>
 #include "wlr_end.hpp"
 
@@ -119,7 +117,7 @@ private:
 	bool m_bCursorVisibleFeedback = false;
 };
 
-extern std::vector< wlr_surface * > wayland_surfaces_deleted;
+extern std::vector< lilypad::WlSurface * > wayland_surfaces_deleted;
 
 extern bool hasFocusWindow;
 
@@ -176,7 +174,7 @@ extern uint32_t mangoapp_flush_control( const std::vector<uint32_t> &msgTypes );
 extern MangoappControlRelay_t mangoapp_relay_control( const std::vector<uint32_t> &msgTypes );
 // uNoDisplay in mangohudctl terms, 0 leaves it, 1 hides, 2 shows.
 extern void mangoapp_post_control( uint32_t uMsgType, uint8_t uNoDisplay, bool bStartLogging );
-struct wlr_surface *steamcompmgr_get_server_input_surface( size_t idx );
+lilypad::WlSurface *steamcompmgr_get_server_input_surface( size_t idx );
 wlserver_vk_swapchain_feedback* steamcompmgr_get_base_layer_swapchain_feedback();
 
 Window x11_find_toplevel_for_xid( _XDisplay *dpy, Window xid );

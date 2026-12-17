@@ -53,7 +53,6 @@
 
 #include "wlr_begin.hpp"
 #include <libliftoff.h>
-#include <wlr/types/wlr_buffer.h>
 #include "libdisplay-info/info.h"
 #include "libdisplay-info/edid.h"
 #include "wlr_end.hpp"

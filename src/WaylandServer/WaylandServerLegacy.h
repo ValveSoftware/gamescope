@@ -10,21 +10,21 @@
 #include "vulkan_include.h"
 
 
-#include "wlr_begin.hpp"
-#include <wlr/types/wlr_compositor.h>
-#include "wlr_end.hpp"
+#include <Lilypad/Core/Types.h>
+#include <Lilypad/Utils/Rc.h>
+#include <Lilypad/Wayland/WP/wp_presentation.h>
+
+namespace lilypad
+{
+    class WlSurface;
+}
 
 namespace gamescope
 {
     class BackendBlob;
 }
 
-// A queued commit can outlive its client, whose disconnect nulls the resource.
-struct wlserver_presentation_feedback
-{
-	struct wl_resource *resource = nullptr;
-};
-using wlserver_presentation_feedback_ref = std::shared_ptr<wlserver_presentation_feedback>;
+using wlserver_presentation_feedback_ref = lilypad::Rc<lilypad::WpPresentationFeedback>;
 
 
 struct wlserver_x11_surface_info;
@@ -65,14 +65,11 @@ struct wlserver_wl_surface_info
 
 	std::shared_ptr<gamescope::CAcquireTimelinePoint> pLastAcquirePoint = {};
 
-	struct wlr_surface *wlr = nullptr;
-	struct wl_listener commit;
-	struct wl_listener destroy;
+	lilypad::WlSurface *surface = nullptr;
+	void *pSurfaceObserver = nullptr;
 
 	std::shared_ptr<wlserver_vk_swapchain_feedback> swapchain_feedback = {};
 	std::optional<VkPresentModeKHR> oCurrentPresentMode;
-
-	std::vector<wlserver_presentation_feedback_ref> pending_presentation_feedbacks;
 
 	std::vector<struct wl_resource *> gamescope_swapchains;
 	gamescope::PresentTiming present_timing;
@@ -81,4 +78,4 @@ struct wlserver_wl_surface_info
 	uint64_t last_refresh_interval = 0;
 };
 
-wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf);
+wlserver_wl_surface_info *get_wl_surface_info( lilypad::WlSurface *surf );

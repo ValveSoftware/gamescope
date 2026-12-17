@@ -500,7 +500,6 @@ namespace gamescope
         void OnCompositorRelease();
 
         wl_buffer *GetHostBuffer() const { return m_pHostBuffer; }
-        wlr_buffer *GetClientBuffer() const { return m_pClientBuffer; }
 
         void Wayland_Buffer_Release( wl_buffer *pBuffer );
         static const wl_buffer_listener s_BufferListener;
@@ -508,7 +507,6 @@ namespace gamescope
     private:
         CWaylandBackend *m_pBackend = nullptr;
         wl_buffer *m_pHostBuffer = nullptr;
-        wlr_buffer *m_pClientBuffer = nullptr;
         bool m_bCompositorAcquired = false;
     };
     const wl_buffer_listener CWaylandFb::s_BufferListener =
