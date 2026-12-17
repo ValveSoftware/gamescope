@@ -28,7 +28,16 @@ wlroots_dep = dependency(
   'wlroots-0.20',
   version: ['>= 0.20.0', '< 0.21.0'],
   fallback: 'wlroots',
-  default_options: ['default_library=static', 'examples=false', 'xwayland=enabled', 'backends=libinput', 'renderers=[]', 'allocators=[]', 'session=enabled'],
+  default_options: [
+    'default_library=static',
+    'examples=false',
+    'xwayland=enabled',
+    'backends=libinput',
+    'renderers=[]',
+    'allocators=[]',
+    'session=enabled',
+    'werror=false',
+  ],
 )
 
 displayinfo_dep = dependency(
