@@ -84,9 +84,7 @@ namespace gamescope
         uint32_t uRefCount = RcObjectOverridable::AddRef();
         if ( !uRefCount && m_pClientBuffer )
         {
-            wlserver_lock();
-            wlr_buffer_lock( m_pClientBuffer );
-            wlserver_unlock( false );
+            wlserver_emit_and_wait( [pClientBuffer = m_pClientBuffer] { wlr_buffer_lock( pClientBuffer ); } );
         }
 
         return uRefCount;
@@ -101,9 +99,7 @@ namespace gamescope
             m_pReleasePoint = nullptr;
             if ( m_pClientBuffer )
             {
-                wlserver_lock();
-                wlr_buffer_unlock( m_pClientBuffer );
-                wlserver_unlock();
+                wlserver_emit( [pClientBuffer = m_pClientBuffer] { wlr_buffer_unlock( pClientBuffer ); } );
             }
         }
 
@@ -119,9 +115,7 @@ namespace gamescope
         m_pClientBuffer = pClientBuffer;
         if ( GetRefCount() )
         {
-            wlserver_lock();
-            wlr_buffer_lock( m_pClientBuffer );
-            wlserver_unlock( false );
+            wlserver_emit_and_wait( [pClientBuffer = m_pClientBuffer] { wlr_buffer_lock( pClientBuffer ); } );
         }
 
         m_pReleasePoint = nullptr;
@@ -136,9 +130,7 @@ namespace gamescope
 
         if ( m_pClientBuffer && GetRefCount() )
         {
-            wlserver_lock();
-            wlr_buffer_unlock( m_pClientBuffer );
-            wlserver_unlock();
+            wlserver_emit( [pClientBuffer = m_pClientBuffer] { wlr_buffer_unlock( pClientBuffer ); } );
             m_pClientBuffer = nullptr;
         }
     }

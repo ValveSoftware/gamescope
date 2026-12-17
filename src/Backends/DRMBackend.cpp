@@ -767,12 +767,13 @@ static constexpr uint32_t s_kSteamDeckOLEDRates[] =
 
 void update_connector_display_info_wl(struct drm_t *drm)
 {
-	wlserver_lock();
-	for ( const auto &control : wlserver.gamescope_controls )
+	wlserver_emit_and_wait( [&]
 	{
-		wlserver_send_gamescope_control( control );
-	}
-	wlserver_unlock();
+		for ( const auto &control : wlserver.gamescope_controls )
+		{
+			wlserver_send_gamescope_control( control );
+		}
+	} );
 }
 
 inline uint64_t drm_calc_s31_32(float val)
@@ -1552,9 +1553,7 @@ static bool setup_best_connector(struct drm_t *drm, bool force, bool initial)
 		const struct wlserver_output_info wlserver_output_info = {
 			.description = k_pszVirtualScreenName,
 		};
-		wlserver_lock();
-		wlserver_set_output_info(&wlserver_output_info);
-		wlserver_unlock();
+		wlserver_emit_and_wait( [&] { wlserver_set_output_info(&wlserver_output_info); } );
 		update_connector_display_info_wl( drm );
 		return true;
 	}
@@ -1612,9 +1611,7 @@ static bool setup_best_connector(struct drm_t *drm, bool force, bool initial)
 		.phys_width = (int) best->GetModeConnector()->mmWidth,
 		.phys_height = (int) best->GetModeConnector()->mmHeight,
 	};
-	wlserver_lock();
-	wlserver_set_output_info(&wlserver_output_info);
-	wlserver_unlock();
+	wlserver_emit_and_wait( [&] { wlserver_set_output_info(&wlserver_output_info); } );
 
 	if (!initial)
 	{

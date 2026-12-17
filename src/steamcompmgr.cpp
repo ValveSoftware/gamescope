@@ -1377,7 +1377,7 @@ struct VRSessionPollState_t
 };
 static VRSessionPollState_t *s_pVRSessionPollState = nullptr;
 
-// Only touched on the steamcompmgr thread, so safe under wlserver_lock.
+// Only touched by the steamcompmgr thread, or by the Wayland thread while that waits on it.
 static bool s_bVRSessionActive = false;
 static std::unordered_set<pid_t> s_setVRClientPids;
 
@@ -2043,20 +2043,21 @@ MouseCursor::MouseCursor(xwayland_ctx_t *ctx)
 
 void MouseCursor::UpdatePosition()
 {
-	wlserver_lock();
-	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
-	m_bConstrained = !!pConstraint;
-	if ( pConstraint && pConstraint->current.cursor_hint.enabled )
+	wlserver_emit_and_wait( [&]
 	{
-		m_x = pConstraint->current.cursor_hint.x;
-		m_y = pConstraint->current.cursor_hint.y;
-	}
-	else
-	{
-		m_x = wlserver.mouse_surface_cursorx;
-		m_y = wlserver.mouse_surface_cursory;
-	}
-	wlserver_unlock();
+		struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+		m_bConstrained = !!pConstraint;
+		if ( pConstraint && pConstraint->current.cursor_hint.enabled )
+		{
+			m_x = pConstraint->current.cursor_hint.x;
+			m_y = pConstraint->current.cursor_hint.y;
+		}
+		else
+		{
+			m_x = wlserver.mouse_surface_cursorx;
+			m_y = wlserver.mouse_surface_cursory;
+		}
+	} );
 }
 
 void MouseCursor::checkSuspension()
@@ -2077,10 +2078,11 @@ void MouseCursor::checkSuspension()
 				// if the window (ie. Steam) doesn't want hover/focus events.
 				if ( window_wants_no_focus_when_mouse_hidden(window) )
 				{
-					wlserver_lock();
-					wlserver_fake_mouse_pos( window->GetGeometry().nWidth - 1, window->GetGeometry().nHeight - 1 );
-					wlserver_mousehide();
-					wlserver_unlock();
+					wlserver_emit_and_wait( [&]
+					{
+						wlserver_fake_mouse_pos( window->GetGeometry().nWidth - 1, window->GetGeometry().nHeight - 1 );
+						wlserver_mousehide();
+					} );
 				}
 			}
 
@@ -2968,27 +2970,28 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 		struct wlr_surface *rootSurface = lastCommit->surf;
 		if ( rootSurface )
 		{
-			wlserver_lock();
-			if ( rootSurface == w->main_surface() || rootSurface == w->override_surface() )
+			wlserver_emit_and_wait( [&]
 			{
-				static bool s_bWarnedAboutBelowSubsurfaces = false;
-				if ( !s_bWarnedAboutBelowSubsurfaces && !wl_list_empty( &rootSurface->current.subsurfaces_below ) )
+				if ( rootSurface == w->main_surface() || rootSurface == w->override_surface() )
 				{
-					non_toplevel_log.warnf( "ignoring below subsurfaces" );
-					s_bWarnedAboutBelowSubsurfaces = true;
-				}
+					static bool s_bWarnedAboutBelowSubsurfaces = false;
+					if ( !s_bWarnedAboutBelowSubsurfaces && !wl_list_empty( &rootSurface->current.subsurfaces_below ) )
+					{
+						non_toplevel_log.warnf( "ignoring below subsurfaces" );
+						s_bWarnedAboutBelowSubsurfaces = true;
+					}
 
-				struct wlr_subsurface *sub;
-				wl_list_for_each( sub, &rootSurface->current.subsurfaces_above, current.link )
-					paint_subsurface_tree( sub, 0, 0, layer, g_zposSubsurface, frameInfo, 0 );
+					struct wlr_subsurface *sub;
+					wl_list_for_each( sub, &rootSurface->current.subsurfaces_above, current.link )
+						paint_subsurface_tree( sub, 0, 0, layer, g_zposSubsurface, frameInfo, 0 );
 
-				if ( struct wlr_xdg_surface *xdgSurface = wlr_xdg_surface_try_from_wlr_surface( rootSurface ) )
-				{
-					PopupPaintData_t popupData = { layer, g_zposSubsurface, frameInfo };
-					wlr_xdg_surface_for_each_popup_surface( xdgSurface, paint_popup_surface, &popupData );
+					if ( struct wlr_xdg_surface *xdgSurface = wlr_xdg_surface_try_from_wlr_surface( rootSurface ) )
+					{
+						PopupPaintData_t popupData = { layer, g_zposSubsurface, frameInfo };
+						wlr_xdg_surface_for_each_popup_surface( xdgSurface, paint_popup_surface, &popupData );
+					}
 				}
-			}
-			wlserver_unlock();
+			} );
 		}
 	}
 
@@ -3056,9 +3059,7 @@ static void refresh_overlay_pointer_target()
 		return;
 	s_LastHitTestSpace = hitTestSpace;
 
-	wlserver_lock();
-	wlserver_refresh_overlay_pointer_target();
-	wlserver_unlock();
+	wlserver_emit_and_wait( [&] { wlserver_refresh_overlay_pointer_target(); } );
 }
 
 // Paint the ancestors nearest the pick that fit the layer budget, the override included.
@@ -3828,10 +3829,11 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 	commit_t *pTornCommit = async && pConnector ? pFocus->HeldCommits[ HELD_COMMIT_BASE ].get() : nullptr;
 	if ( pTornCommit && pTornCommit->present_timing.serial )
 	{
-		wlserver_lock();
-		wlserver_present_timing_report( pTornCommit->present_timing, pTornCommit->present_time, pTornCommit->latch_time,
-			pTornCommit->predicted_present_time, pTornCommit->earliest_present_time, pTornCommit->earliest_latch_time );
-		wlserver_unlock();
+		wlserver_emit_and_wait( [&]
+		{
+			wlserver_present_timing_report( pTornCommit->present_timing, pTornCommit->present_time, pTornCommit->latch_time,
+				pTornCommit->predicted_present_time, pTornCommit->earliest_present_time, pTornCommit->earliest_latch_time );
+		} );
 	}
 
 	std::optional<gamescope::GamescopeScreenshotInfo> oScreenshotInfo =
@@ -4214,12 +4216,13 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 
 				if ( bScreenshotSuccess && oScreenshotInfo->bWaylandRequested )
 				{
-						wlserver_lock();
-						for ( const auto &control : wlserver.gamescope_controls )
+						wlserver_emit( [sPath = oScreenshotInfo->szScreenshotPath]
 						{
-							gamescope_control_send_screenshot_taken( control, oScreenshotInfo->szScreenshotPath.c_str() );
-						}
-						wlserver_unlock();
+							for ( const auto &control : wlserver.gamescope_controls )
+							{
+								gamescope_control_send_screenshot_taken( control, sPath.c_str() );
+							}
+						} );
 				}
 			});
 
@@ -5298,9 +5301,8 @@ void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > 
 	else if ( pFirstRouted != inputFocus )
 		inputFocus->Raise();
 
-	wlserver_lock();
-	bool bDragging = wlserver.drag_anchor.surface && wlserver.drag_anchor.surface == w->main_surface();
-	wlserver_unlock();
+	bool bDragging = false;
+	wlserver_emit_and_wait( [&] { bDragging = wlserver.drag_anchor.surface && wlserver.drag_anchor.surface == w->main_surface(); } );
 
 	// X confines the pointer to the screen, so clamp the focus window into it
 	// once, per axis, unless a client may still be dragging it. An axis the
@@ -5754,19 +5756,20 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	// Steam's touch keyboard (mode 2) types into what is beneath it.
 	if ( pFocus == GetCurrentFocus() && ( !steam_overlay_has_input( pFocus ) || pFocus->inputFocusMode == 2 ) )
 	{
-		wlserver_lock();
-		struct wlr_surface *pClicked = wlserver.clicked_overlay;
-		std::vector<steamcompmgr_win_t *> overlays = layer_overlays_top_down( pFocus );
-		auto iter = std::find_if( overlays.begin(), overlays.end(),
-			[]( steamcompmgr_win_t *w ) { return w->xdg().surface.uLayerInputFocusMode == 1; } );
-		if ( iter == overlays.end() && pClicked )
+		wlserver_emit_and_wait( [&]
 		{
-			iter = std::find_if( overlays.begin(), overlays.end(),
-				[pClicked]( steamcompmgr_win_t *w ) { return w->xdg().surface.uLayerInputFocusMode == 2 && w->main_surface() == pClicked; } );
-		}
-		if ( iter != overlays.end() )
-			pFocus->keyboardFocusWindow = *iter;
-		wlserver_unlock();
+			struct wlr_surface *pClicked = wlserver.clicked_overlay;
+			std::vector<steamcompmgr_win_t *> overlays = layer_overlays_top_down( pFocus );
+			auto iter = std::find_if( overlays.begin(), overlays.end(),
+				[]( steamcompmgr_win_t *w ) { return w->xdg().surface.uLayerInputFocusMode == 1; } );
+			if ( iter == overlays.end() && pClicked )
+			{
+				iter = std::find_if( overlays.begin(), overlays.end(),
+					[pClicked]( steamcompmgr_win_t *w ) { return w->xdg().surface.uLayerInputFocusMode == 2 && w->main_surface() == pClicked; } );
+			}
+			if ( iter != overlays.end() )
+				pFocus->keyboardFocusWindow = *iter;
+		} );
 	}
 
 	// TODO(strategy): multi-seat on Wayland side
@@ -5778,19 +5781,18 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		if (pFocus->keyboardFocusWindow != previousLocalFocus.keyboardFocusWindow ||
 			pFocus->ulVirtualFocusKey   != s_ulPreviousGlobalFocusKey )
 		{
-			wlserver_lock();
-
-			if ( win_surface(pFocus->keyboardFocusWindow) != nullptr )
+			wlserver_emit_and_wait( [&]
 			{
-				wlserver_keyboardfocus( pFocus->keyboardFocusWindow->main_surface() );
-				focus_log.debugf( "Setting keyboard focus to: %s (%x)", pFocus->keyboardFocusWindow->debug_name(), pFocus->keyboardFocusWindow->id() );
-			}
-			else
-			{
-				wlserver_release_layer_keyboard_focus();
-			}
-
-			wlserver_unlock();
+				if ( win_surface(pFocus->keyboardFocusWindow) != nullptr )
+				{
+					wlserver_keyboardfocus( pFocus->keyboardFocusWindow->main_surface() );
+					focus_log.debugf( "Setting keyboard focus to: %s (%x)", pFocus->keyboardFocusWindow->debug_name(), pFocus->keyboardFocusWindow->id() );
+				}
+				else
+				{
+					wlserver_release_layer_keyboard_focus();
+				}
+			} );
 		}
 
 		s_ulPreviousGlobalFocusKey = pFocus->ulVirtualFocusKey;
@@ -5801,20 +5803,21 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		static gamescope::VirtualConnectorKey_t s_ulPreviousGlobalFocusKey;
 
 		// Surface destruction clears these pointers on the Wayland thread.
-		wlserver_lock();
-		// The Steam overlay paints above layer overlays.
-		std::vector<struct wlr_surface *> pointerOverlays;
-		if ( !steam_overlay_has_input( pFocus ) )
+		wlserver_emit_and_wait( [&]
 		{
-			for ( steamcompmgr_win_t *w : layer_overlays_top_down( pFocus ) )
+			// The Steam overlay paints above layer overlays.
+			std::vector<struct wlr_surface *> pointerOverlays;
+			if ( !steam_overlay_has_input( pFocus ) )
 			{
-				if ( w->main_surface() )
-					pointerOverlays.push_back( w->main_surface() );
+				for ( steamcompmgr_win_t *w : layer_overlays_top_down( pFocus ) )
+				{
+					if ( w->main_surface() )
+						pointerOverlays.push_back( w->main_surface() );
+				}
 			}
-		}
-		wlserver.steam_overlay_has_input = gamescope::VirtualConnectorIsSingleOutput() && steam_overlay_has_input( pFocus );
-		wlserver_set_pointer_overlays( std::move( pointerOverlays ) );
-		wlserver_unlock();
+			wlserver.steam_overlay_has_input = gamescope::VirtualConnectorIsSingleOutput() && steam_overlay_has_input( pFocus );
+			wlserver_set_pointer_overlays( std::move( pointerOverlays ) );
+		} );
 
 		// Tell wlserver about our keyboard/mouse focus.
 		if ( pFocus->inputFocusWindow   != previousLocalFocus.inputFocusWindow ||
@@ -5823,45 +5826,44 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		{
 			if ( win_surface(pFocus->inputFocusWindow) != nullptr )
 			{
-				wlserver_lock();
-
-				wlserver_clear_dropdowns();
-				if ( win_surface( pFocus->overrideWindow ) != nullptr )
+				wlserver_emit_and_wait( [&]
 				{
-					// Relative to the focus window's origin, matching the cursor's coordinate space.
-					int32_t nBaseX = pFocus->focusWindow ? pFocus->focusWindow->GetGeometry().nX : 0;
-					int32_t nBaseY = pFocus->focusWindow ? pFocus->focusWindow->GetGeometry().nY : 0;
-					wlserver_notify_dropdown( pFocus->overrideWindow->main_surface(),
-											  pFocus->overrideWindow->xwayland().a.x - nBaseX,
-											  pFocus->overrideWindow->xwayland().a.y - nBaseY );
-				}
-
-				if ( gamescope::VirtualConnectorInSteamPerAppState() && pFocus->inputFocusWindow )
-				{
-					if ( pFocus->inputFocusWindow->type == steamcompmgr_win_type_t::XWAYLAND )
+					wlserver_clear_dropdowns();
+					if ( win_surface( pFocus->overrideWindow ) != nullptr )
 					{
-						xwayland_ctx_t *ctx = pFocus->inputFocusWindow->xwayland().ctx;
-						bool bTouchPointerEmulation = gamescope::VirtualConnectorKeyIsNonSteamWindow( pFocus->ulVirtualFocusKey );
+						// Relative to the focus window's origin, matching the cursor's coordinate space.
+						int32_t nBaseX = pFocus->focusWindow ? pFocus->focusWindow->GetGeometry().nX : 0;
+						int32_t nBaseY = pFocus->focusWindow ? pFocus->focusWindow->GetGeometry().nY : 0;
+						wlserver_notify_dropdown( pFocus->overrideWindow->main_surface(),
+												  pFocus->overrideWindow->xwayland().a.x - nBaseX,
+												  pFocus->overrideWindow->xwayland().a.y - nBaseY );
+					}
 
-						if ( !ctx->obTouchPointerEmulation || *ctx->obTouchPointerEmulation != bTouchPointerEmulation )
+					if ( gamescope::VirtualConnectorInSteamPerAppState() && pFocus->inputFocusWindow )
+					{
+						if ( pFocus->inputFocusWindow->type == steamcompmgr_win_type_t::XWAYLAND )
 						{
-							xwm_log.infof( "Changing touch pointer emulation for display %u to %s\n", ctx->xwayland_server->get_index(), bTouchPointerEmulation ? "true" : "false" );
+							xwayland_ctx_t *ctx = pFocus->inputFocusWindow->xwayland().ctx;
+							bool bTouchPointerEmulation = gamescope::VirtualConnectorKeyIsNonSteamWindow( pFocus->ulVirtualFocusKey );
 
-							uint32_t uValue = bTouchPointerEmulation ? 1 : 0;
-							XChangeProperty( ctx->dpy, ctx->root, ctx->atoms.steamosTouchPointerEmulation, XA_CARDINAL, 32, PropModeReplace,
-											(unsigned char *)&uValue, 1 );
-							ctx->obTouchPointerEmulation = bTouchPointerEmulation;
+							if ( !ctx->obTouchPointerEmulation || *ctx->obTouchPointerEmulation != bTouchPointerEmulation )
+							{
+								xwm_log.infof( "Changing touch pointer emulation for display %u to %s\n", ctx->xwayland_server->get_index(), bTouchPointerEmulation ? "true" : "false" );
+
+								uint32_t uValue = bTouchPointerEmulation ? 1 : 0;
+								XChangeProperty( ctx->dpy, ctx->root, ctx->atoms.steamosTouchPointerEmulation, XA_CARDINAL, 32, PropModeReplace,
+												(unsigned char *)&uValue, 1 );
+								ctx->obTouchPointerEmulation = bTouchPointerEmulation;
+							}
 						}
 					}
-				}
 
-				if ( win_surface(pFocus->inputFocusWindow) != nullptr && pFocus->cursor )
-				{
-					wlserver_mousefocus( pFocus->inputFocusWindow->main_surface(), pFocus->cursor->x(), pFocus->cursor->y() );
-					focus_log.debugf( "Setting mouse focus to: %s (%x)", pFocus->inputFocusWindow->debug_name(), pFocus->inputFocusWindow->id() );
-				}
-
-				wlserver_unlock();
+					if ( win_surface(pFocus->inputFocusWindow) != nullptr && pFocus->cursor )
+					{
+						wlserver_mousefocus( pFocus->inputFocusWindow->main_surface(), pFocus->cursor->x(), pFocus->cursor->y() );
+						focus_log.debugf( "Setting mouse focus to: %s (%x)", pFocus->inputFocusWindow->debug_name(), pFocus->inputFocusWindow->id() );
+					}
+				} );
 			}
 
 			// Hide cursor on transitioning between xwaylands
@@ -5879,16 +5881,18 @@ determine_and_apply_focus( global_focus_t *pFocus )
 			// do wlserver_mousefocus and need to update m_x and m_y of the cursor.
 			if ( pFocus->inputFocusWindow->GetFocus()->bResetToCorner )
 			{
-				wlserver_lock();
-				wlserver_mousewarp( pFocus->inputFocusWindow->GetGeometry().nWidth / 2, pFocus->inputFocusWindow->GetGeometry().nHeight / 2, 0, true );
-				wlserver_fake_mouse_pos( pFocus->inputFocusWindow->GetGeometry().nWidth - 1, pFocus->inputFocusWindow->GetGeometry().nHeight - 1 );
-				wlserver_unlock();
+				wlserver_emit_and_wait( [&]
+				{
+					wlserver_mousewarp( pFocus->inputFocusWindow->GetGeometry().nWidth / 2, pFocus->inputFocusWindow->GetGeometry().nHeight / 2, 0, true );
+					wlserver_fake_mouse_pos( pFocus->inputFocusWindow->GetGeometry().nWidth - 1, pFocus->inputFocusWindow->GetGeometry().nHeight - 1 );
+				} );
 			}
 			else if ( pFocus->inputFocusWindow->GetFocus()->bResetToCenter )
 			{
-				wlserver_lock();
-				wlserver_mousewarp( pFocus->inputFocusWindow->GetGeometry().nWidth / 2, pFocus->inputFocusWindow->GetGeometry().nHeight / 2, 0, true );
-				wlserver_unlock();
+				wlserver_emit_and_wait( [&]
+				{
+					wlserver_mousewarp( pFocus->inputFocusWindow->GetGeometry().nWidth / 2, pFocus->inputFocusWindow->GetGeometry().nHeight / 2, 0, true );
+				} );
 			}
 
 			pFocus->inputFocusWindow->GetFocus()->bResetToCorner = false;
@@ -6045,12 +6049,13 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	{
 		auto now = get_time_in_milliseconds();
 
-		wlserver_lock();
-		wlserver_touchdown( 0.5, 0.5, 0, now );
-		wlserver_touchup( 0, now + 1 );
-		wlserver_touchframe();
-		wlserver_mousehide();
-		wlserver_unlock();
+		wlserver_emit( [now]
+		{
+			wlserver_touchdown( 0.5, 0.5, 0, now );
+			wlserver_touchup( 0, now + 1 );
+			wlserver_touchframe();
+			wlserver_mousehide();
+		} );
 	}
 
 	pFocus->ulCurrentFocusSerial = ulFocusSerial;
@@ -6732,33 +6737,34 @@ static void configure_request(xwayland_ctx_t *ctx, XConfigureRequestEvent *confi
 	if ( w && ( configureRequest->value_mask & ( CWX | CWY ) ) && w->xwayland().a.map_state == IsViewable )
 	{
 		// Any window moved during a press may be the drag target, the anchor only applies under the pointer.
-		wlserver_lock();
-		struct wlr_surface *pSurface = w->main_surface();
-		if ( pSurface && wlserver_input_held() )
+		wlserver_emit_and_wait( [&]
 		{
-			// An axis the request leaves out falls back to where the anchor last saw it.
-			bool bTracked = wlserver.drag_anchor.surface == pSurface;
-			int nGrantX = ( configureRequest->value_mask & CWX ) ? changes.x : ( bTracked ? wlserver.drag_anchor.last_x : w->xwayland().a.x );
-			int nGrantY = ( configureRequest->value_mask & CWY ) ? changes.y : ( bTracked ? wlserver.drag_anchor.last_y : w->xwayland().a.y );
+			struct wlr_surface *pSurface = w->main_surface();
+			if ( pSurface && wlserver_input_held() )
+			{
+				// An axis the request leaves out falls back to where the anchor last saw it.
+				bool bTracked = wlserver.drag_anchor.surface == pSurface;
+				int nGrantX = ( configureRequest->value_mask & CWX ) ? changes.x : ( bTracked ? wlserver.drag_anchor.last_x : w->xwayland().a.x );
+				int nGrantY = ( configureRequest->value_mask & CWY ) ? changes.y : ( bTracked ? wlserver.drag_anchor.last_y : w->xwayland().a.y );
 
-			xwm_log.debugf( "drag anchor: win 0x%x moved to %d,%d during a press", w->id(), nGrantX, nGrantY );
-			wlserver_drag_anchor_move( pSurface, nGrantX, nGrantY, w->xwayland().a.x, w->xwayland().a.y );
-			w->placed = false;
-		}
-		else if ( pSurface && pSurface == wlserver.drag_settle_surface )
-		{
-			// A client keeps moving until it sees the release, the budget bounds one that never stops.
-			if ( --wlserver.drag_settle_budget <= 0 )
-				wlserver.drag_settle_surface = nullptr;
+				xwm_log.debugf( "drag anchor: win 0x%x moved to %d,%d during a press", w->id(), nGrantX, nGrantY );
+				wlserver_drag_anchor_move( pSurface, nGrantX, nGrantY, w->xwayland().a.x, w->xwayland().a.y );
+				w->placed = false;
+			}
+			else if ( pSurface && pSurface == wlserver.drag_settle_surface )
+			{
+				// A client keeps moving until it sees the release, the budget bounds one that never stops.
+				if ( --wlserver.drag_settle_budget <= 0 )
+					wlserver.drag_settle_surface = nullptr;
 
-			int nGrantX = ( configureRequest->value_mask & CWX ) ? changes.x : w->xwayland().a.x;
-			int nGrantY = ( configureRequest->value_mask & CWY ) ? changes.y : w->xwayland().a.y;
+				int nGrantX = ( configureRequest->value_mask & CWX ) ? changes.x : w->xwayland().a.x;
+				int nGrantY = ( configureRequest->value_mask & CWY ) ? changes.y : w->xwayland().a.y;
 
-			xwm_log.debugf( "drag anchor: win 0x%x re-asserted %d,%d after its drag", w->id(), nGrantX, nGrantY );
-			w->placed = false;
-			MakeFocusDirty();
-		}
-		wlserver_unlock();
+				xwm_log.debugf( "drag anchor: win 0x%x re-asserted %d,%d after its drag", w->id(), nGrantX, nGrantY );
+				w->placed = false;
+				MakeFocusDirty();
+			}
+		} );
 	}
 
 	XConfigureWindow( ctx->dpy, configureRequest->window, configureRequest->value_mask, &changes );
@@ -6796,9 +6802,7 @@ finish_destroy_win(xwayland_ctx_t *ctx, Window id, bool gone)
                 w->commit_queue.clear();
 			}
 
-			wlserver_lock();
-			wlserver_x11_surface_info_finish( &w->xwayland().surface );
-			wlserver_unlock();
+			wlserver_emit_and_wait( [&] { wlserver_x11_surface_info_finish( &w->xwayland().surface ); } );
 			delete w;
 			break;
 		}
@@ -6922,48 +6926,44 @@ handle_wl_surface_id(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, uint32_t surfac
 	struct wlr_surface *current_surface = NULL;
 	struct wlr_surface *main_surface = NULL;
 
-	wlserver_lock();
-
-	if ( surfaceID )
+	wlserver_emit_and_wait( [&]
 	{
-		ctx->xwayland_server->set_wl_id( &w->xwayland().surface, surfaceID );
-	}
-	else
-	{
-		ctx->xwayland_server->link_override( &w->xwayland().surface );
-	}
+		if ( surfaceID )
+		{
+			ctx->xwayland_server->set_wl_id( &w->xwayland().surface, surfaceID );
+		}
+		else
+		{
+			ctx->xwayland_server->link_override( &w->xwayland().surface );
+		}
 
-	current_surface = w->xwayland().surface.current_surface();
-	main_surface = w->xwayland().surface.main_surface;
-	if ( current_surface == NULL )
-	{
-		wlserver_unlock();
-		return;
-	}
+		current_surface = w->xwayland().surface.current_surface();
+		main_surface = w->xwayland().surface.main_surface;
+		if ( current_surface == NULL )
+			return;
 
-	global_focus_t *pCurrentFocus = GetCurrentFocus();
-	if ( pCurrentFocus )
-	{
-		// If we already focused on our side and are handling this late,
-		// let wayland know now.
-		if ( w == pCurrentFocus->inputFocusWindow )
-			wlserver_mousefocus( main_surface, INT32_MAX, INT32_MAX );
+		global_focus_t *pCurrentFocus = GetCurrentFocus();
+		if ( pCurrentFocus )
+		{
+			// If we already focused on our side and are handling this late,
+			// let wayland know now.
+			if ( w == pCurrentFocus->inputFocusWindow )
+				wlserver_mousefocus( main_surface, INT32_MAX, INT32_MAX );
 
-		steamcompmgr_win_t *keyboardFocusWindow = pCurrentFocus->inputFocusWindow;
+			steamcompmgr_win_t *keyboardFocusWindow = pCurrentFocus->inputFocusWindow;
 
-		if ( gamescope::VirtualConnectorIsSingleOutput() &&
-		     keyboardFocusWindow && keyboardFocusWindow->inputFocusMode == 2 )
-			keyboardFocusWindow = pCurrentFocus->focusWindow;
+			if ( gamescope::VirtualConnectorIsSingleOutput() &&
+			     keyboardFocusWindow && keyboardFocusWindow->inputFocusMode == 2 )
+				keyboardFocusWindow = pCurrentFocus->focusWindow;
 
-		// The focus pass won't hand the keyboard back to an overlay that still holds it.
-		if ( w == keyboardFocusWindow && !win_is_layer_overlay( pCurrentFocus->keyboardFocusWindow ) )
-			wlserver_keyboardfocus( main_surface );
-	}
+			// The focus pass won't hand the keyboard back to an overlay that still holds it.
+			if ( w == keyboardFocusWindow && !win_is_layer_overlay( pCurrentFocus->keyboardFocusWindow ) )
+				wlserver_keyboardfocus( main_surface );
+		}
 
-	// Pull the first buffer out of that window, if needed
-	xwayland_surface_commit( current_surface );
-
-	wlserver_unlock();
+		// Pull the first buffer out of that window, if needed
+		xwayland_surface_commit( current_surface );
+	} );
 }
 
 static void
@@ -7201,7 +7201,7 @@ void gamescope_set_selection(std::string contents, GamescopeSelection eSelection
 
 void gamescope_set_selection_from_wayland(std::shared_ptr<std::string> contents)
 {
-	// Called under the wlserver lock, X11 and the backend are left to the steamcompmgr thread.
+	// Called on the Wayland thread, X11 and the backend are left to the steamcompmgr thread.
 	s_pWaylandSelection = contents;
 	if (contents)
 		nudge_steamcompmgr();
@@ -7392,7 +7392,10 @@ static constexpr uint64_t k_ulVRRScheduleFudge = 200'000; // 0.2ms
 static void
 steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 {
-	if ( w->unlockedForFrameCallback && w->receivedDoneCommit && w->current_surface() )
+	assert( wlserver_is_command_thread() );
+
+	wlr_surface *current_surface = w->current_surface();
+	if ( current_surface && w->unlockedForFrameCallback && w->receivedDoneCommit )
 	{
 		// TODO: Look into making this _RAW
 		// wlroots, seems to just use normal MONOTONIC
@@ -7410,11 +7413,7 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		w->last_commit_first_latch_time = bOnSchedule ? ulSchedule : ulNow;
 
 		// Acknowledge commit once.
-		wlserver_lock();
-
-		wlr_surface *current_surface = w->current_surface();
 		wlr_surface *main_surface = w->main_surface();
-
 		if ( main_surface != nullptr )
 		{
 			// Subsurfaces and popups commit independently of their toplevel.
@@ -7438,8 +7437,6 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		{
 			wlserver_send_frame_done(current_surface, &now);
 		}
-
-		wlserver_unlock();
 	}
 }
 
@@ -7895,9 +7892,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 			{
 				bool root_size_identical = server->ctx->root_width == width && server->ctx->root_height == height;
 
-				wlserver_lock();
-				wlserver_set_xwayland_server_mode( server_idx, width, height, g_nOutputRefresh );
-				wlserver_unlock();
+				wlserver_emit_and_wait( [&] { wlserver_set_xwayland_server_mode( server_idx, width, height, g_nOutputRefresh ); } );
 
 				if ( root_size_identical )
 				{
@@ -8107,9 +8102,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 	{
 		std::string sLayout = get_string_prop( ctx, ctx->root, ctx->atoms.gamescopeKeyboardLayout );
 
-		wlserver_lock();
-		wlserver_set_keyboard_layout( sLayout.c_str() );
-		wlserver_unlock();
+		wlserver_emit( [sLayout] { wlserver_set_keyboard_layout( sLayout.c_str() ); } );
 	}
 	if ( ev->atom == ctx->atoms.gamescopeColorLookPQ )
 	{
@@ -8239,23 +8232,24 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 		uint32_t identifier = get_prop(ctx, ctx->root, ctx->atoms.gamescopeCreateXWaylandServer, 0);
 		if (identifier)
 		{
-			wlserver_lock();
-			uint32_t server_id = (uint32_t)wlserver_make_new_xwayland_server();
-			assert(server_id != ~0u);
-			gamescope_xwayland_server_t *server = wlserver_get_xwayland_server(server_id);
-			init_xwayland_ctx(server_id, server);
-			char propertyString[256];
-			snprintf(propertyString, sizeof(propertyString), "%u %u %s", identifier, server_id, server->get_nested_display_name());
-			XTextProperty text_property =
+			wlserver_emit_and_wait( [&]
 			{
-				.value = (unsigned char *)propertyString,
-				.encoding = ctx->atoms.utf8StringAtom,
-				.format = 8,
-				.nitems = strlen(propertyString),
-			};
-			g_SteamCompMgrWaiter.AddWaitable( server->ctx.get() );
-			XSetTextProperty( ctx->dpy, ctx->root, &text_property, ctx->atoms.gamescopeCreateXWaylandServerFeedback );
-			wlserver_unlock();
+				uint32_t server_id = (uint32_t)wlserver_make_new_xwayland_server();
+				assert(server_id != ~0u);
+				gamescope_xwayland_server_t *server = wlserver_get_xwayland_server(server_id);
+				init_xwayland_ctx(server_id, server);
+				char propertyString[256];
+				snprintf(propertyString, sizeof(propertyString), "%u %u %s", identifier, server_id, server->get_nested_display_name());
+				XTextProperty text_property =
+				{
+					.value = (unsigned char *)propertyString,
+					.encoding = ctx->atoms.utf8StringAtom,
+					.format = 8,
+					.nitems = strlen(propertyString),
+				};
+				g_SteamCompMgrWaiter.AddWaitable( server->ctx.get() );
+				XSetTextProperty( ctx->dpy, ctx->root, &text_property, ctx->atoms.gamescopeCreateXWaylandServerFeedback );
+			} );
 		}
 	}
 	if (ev->atom == ctx->atoms.gamescopeDestroyXWaylandServer)
@@ -8349,10 +8343,11 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 			});
 #endif
 
-			wlserver_lock();
-			g_SteamCompMgrWaiter.RemoveWaitable( server->ctx.get() );
-			wlserver_destroy_xwayland_server(server);
-			wlserver_unlock();
+			wlserver_emit_and_wait( [&]
+			{
+				g_SteamCompMgrWaiter.RemoveWaitable( server->ctx.get() );
+				wlserver_destroy_xwayland_server(server);
+			} );
 
 			MakeFocusDirty();
 		}
@@ -8453,9 +8448,7 @@ steamcompmgr_exit(void)
 
     gamescope::IBackend::Set( nullptr );
 
-    wlserver_lock();
     wlserver_shutdown();
-    wlserver_unlock(false);
 }
 
 [[noreturn]] static int
@@ -8833,7 +8826,7 @@ static bool has_legacy_mangoapp_reader()
 
 void handle_presented_for_window( steamcompmgr_win_t* w )
 {
-	// wlserver_lock is held.
+	// On the Wayland thread.
 
 	uint64_t next_refresh_time = g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank;
 
@@ -9098,11 +9091,12 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	if ( w == nullptr )
 	{
-		wlserver_lock();
-		wlserver_present_timing_discard( reslistentry.present_timing );
-		wlserver_presentation_feedback_discard( reslistentry.presentation_feedbacks );
-		wlr_buffer_unlock( buf );
-		wlserver_unlock();
+		wlserver_emit( [timing = std::move( reslistentry.present_timing ), feedbacks = std::move( reslistentry.presentation_feedbacks ), buf]() mutable
+		{
+			wlserver_present_timing_discard( timing );
+			wlserver_presentation_feedback_discard( feedbacks );
+			wlr_buffer_unlock( buf );
+		} );
 		xwm_log.errorf( "waylandres but no win" );
 		return;
 	}
@@ -9141,11 +9135,12 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	if ( bOnlyCurrentSurface && !for_current_surface )
 	{
-		wlserver_lock();
-		wlserver_present_timing_discard( reslistentry.present_timing );
-		wlserver_presentation_feedback_discard( reslistentry.presentation_feedbacks );
-		wlr_buffer_unlock( buf );
-		wlserver_unlock();
+		wlserver_emit( [timing = std::move( reslistentry.present_timing ), feedbacks = std::move( reslistentry.presentation_feedbacks ), buf]() mutable
+		{
+			wlserver_present_timing_discard( timing );
+			wlserver_presentation_feedback_discard( feedbacks );
+			wlr_buffer_unlock( buf );
+		} );
 		w->receivedDoneCommit = true;
 		return;
 	}
@@ -9159,9 +9154,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	if ( already_exists && !reslistentry.feedback && reslistentry.presentation_feedbacks.empty() && !reslistentry.present_timing.serial )
 	{
-		wlserver_lock();
-		wlr_buffer_unlock( buf );
-		wlserver_unlock();
+		wlserver_emit( [buf] { wlr_buffer_unlock( buf ); } );
 		xwm_log.debugf( "got the same buffer committed twice, ignoring." );
 
 		// If we have a duplicated commit + frame callback, ensure that is signalled.
@@ -9379,9 +9372,9 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 void check_new_xwayland_res(xwayland_ctx_t *ctx)
 {
-	// When importing buffer, we'll potentially need to perform operations with
-	// a wlserver lock (e.g. wlr_buffer_lock). We can't do this with a
-	// wayland_commit_queue lock because that causes deadlocks.
+	// When importing buffer, we'll potentially need to wait on the Wayland
+	// thread (e.g. wlr_buffer_lock). We can't do this with a
+	// wayland_commit_queue lock because that thread takes it to queue commits.
 	std::vector<ResListEntry_t>& tmp_queue = ctx->xwayland_server->retrieve_commits();
 
 	for ( uint32_t i = 0; i < tmp_queue.size(); i++ )
@@ -9416,9 +9409,15 @@ static void check_new_non_toplevel_res()
 
 	std::vector<NonToplevelImport_t> imports;
 
+	// Saves waiting on the Wayland thread every pass.
 	{
-		wlserver_lock();
+		std::lock_guard<std::mutex> lock( wlserver.non_toplevel_commit_lock );
+		if ( wlserver.non_toplevel_commit_queue.empty() )
+			return;
+	}
 
+	wlserver_emit_and_wait( [&]
+	{
 		std::vector<ResListEntry_t> queue = wlserver_non_toplevel_commit_queue();
 		std::vector<NonToplevelCommit_t> &deferred = wlserver_non_toplevel_deferred_commits();
 		imports.reserve( queue.size() );
@@ -9451,9 +9450,7 @@ static void check_new_non_toplevel_res()
 			imports.push_back( NonToplevelImport_t{ commit.buf, commit.pReleasePoint } );
 			deferred.push_back( std::move( commit ) );
 		}
-
-		wlserver_unlock();
-	}
+	} );
 
 	if ( imports.empty() )
 		return;
@@ -10248,31 +10245,6 @@ void steamcompmgr_check_xdg(bool vblank, uint64_t vblank_idx)
 	check_new_xdg_res();
 
 	handle_done_commits_xdg( vblank, vblank_idx );
-
-	// When we have observed both a complete commit and a VBlank, we should request a new frame.
-	if (vblank)
-	{
-		for ( const auto& xdg_win : g_steamcompmgr_xdg_wins )
-		{
-			steamcompmgr_flush_frame_done(xdg_win.get());
-		}
-
-		wlserver_lock();
-		handle_presented_xdg();
-
-		// The deferred entries own their buffer lock, so dropping them releases it.
-		for ( auto &commit : wlserver_non_toplevel_deferred_commits() )
-		{
-			if ( !commit.presentation_feedbacks.empty() )
-				wlserver_presentation_feedback_presented(
-					commit.presentation_feedbacks,
-					g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank, g_SteamCompMgrAppRefreshCycle,
-					commit.sequence );
-		}
-		wlserver_non_toplevel_deferred_commits().clear();
-
-		wlserver_unlock();
-	}
 }
 
 void update_edid_prop()
@@ -11227,10 +11199,11 @@ steamcompmgr_main(int argc, char **argv)
 			if ( g_nXWaylandCount > 1 )
 			{
 				g_nNestedHeight = ( g_nNestedWidth * g_nOutputHeight ) / g_nOutputWidth;
-				wlserver_lock();
-				// Update only Steam, the root ctx, with the new output size for now
-				wlserver_set_xwayland_server_mode( 0, g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh );
-				wlserver_unlock();
+				wlserver_emit_and_wait( [&]
+				{
+					// Update only Steam, the root ctx, with the new output size for now
+					wlserver_set_xwayland_server_mode( 0, g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh );
+				} );
 			}
 
 			// XXX(JoshA): Remake this. It sucks.
@@ -11365,15 +11338,6 @@ steamcompmgr_main(int argc, char **argv)
 				// Import can add ready commits to the done list.
 				check_new_xwayland_res(server->ctx.get());
 				handle_done_commits_xwayland(server->ctx.get(), vblank, vblank_idx);
-
-				// When we have observed both a complete commit and a VBlank, we should request a new frame.
-				if (vblank)
-				{
-					for (steamcompmgr_win_t *w = server->ctx->list; w; w = w->xwayland().next)
-					{
-						steamcompmgr_flush_frame_done(w);
-					}
-				}
 			}
 		}
 
@@ -11414,11 +11378,37 @@ steamcompmgr_main(int argc, char **argv)
 
 		if ( vblank )
 		{
-			wlserver_lock();
-			gamescope_xwayland_server_t *server = NULL;
-			for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
-				handle_presented_xwayland( server->ctx.get() );
-			wlserver_unlock();
+			// One wait a vblank covers every window's frame callbacks and feedback.
+			wlserver_emit_and_wait( [&]
+			{
+				gamescope_xwayland_server_t *server = NULL;
+
+				// When we have observed both a complete commit and a VBlank, we should request a new frame.
+				for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
+				{
+					for (steamcompmgr_win_t *w = server->ctx->list; w; w = w->xwayland().next)
+						steamcompmgr_flush_frame_done(w);
+				}
+
+				for ( const auto& xdg_win : g_steamcompmgr_xdg_wins )
+					steamcompmgr_flush_frame_done(xdg_win.get());
+
+				handle_presented_xdg();
+
+				// The deferred entries own their buffer lock, so dropping them releases it.
+				for ( auto &commit : wlserver_non_toplevel_deferred_commits() )
+				{
+					if ( !commit.presentation_feedbacks.empty() )
+						wlserver_presentation_feedback_presented(
+							commit.presentation_feedbacks,
+							g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank, g_SteamCompMgrAppRefreshCycle,
+							commit.sequence );
+				}
+				wlserver_non_toplevel_deferred_commits().clear();
+
+				for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
+					handle_presented_xwayland( server->ctx.get() );
+			} );
 		}
 
 		//
