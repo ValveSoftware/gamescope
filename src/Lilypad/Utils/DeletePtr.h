@@ -33,6 +33,8 @@ namespace lilypad
 
         DeletePtr& operator = (std::nullptr_t)
         {
+            if (m_ptr)
+                Deleter(m_ptr);
             m_ptr = nullptr;
             return *this;
         }
@@ -41,8 +43,13 @@ namespace lilypad
 
         DeletePtr& operator = (DeletePtr&& other)
         {
-            this->m_ptr = other.m_ptr;
-            other.m_ptr = nullptr;
+            if (this != &other)
+            {
+                if (m_ptr)
+                    Deleter(m_ptr);
+                this->m_ptr = other.m_ptr;
+                other.m_ptr = nullptr;
+            }
             return *this;
         }
 
@@ -54,7 +61,7 @@ namespace lilypad
         bool operator != (const DeletePtr& other) const { return m_ptr != other.m_ptr; }
 
         bool operator == (T *pOther) const { return m_ptr == pOther; }
-        bool operator != (T *pOther) const { return m_ptr == pOther; }
+        bool operator != (T *pOther) const { return m_ptr != pOther; }
 
         bool operator == (std::nullptr_t) const { return m_ptr == nullptr; }
         bool operator != (std::nullptr_t) const { return m_ptr != nullptr; }

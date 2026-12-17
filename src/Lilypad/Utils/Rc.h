@@ -217,7 +217,7 @@ namespace lilypad
         bool operator != (const Rc &other) const { return m_object != other.m_object; }
 
         bool operator == (T *pOther) const { return m_object == pOther; }
-        bool operator != (T *pOther) const { return m_object == pOther; }
+        bool operator != (T *pOther) const { return m_object != pOther; }
 
         bool operator == (std::nullptr_t) const { return m_object == nullptr; }
         bool operator != (std::nullptr_t) const { return m_object != nullptr; }

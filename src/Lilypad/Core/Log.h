@@ -1,5 +1,17 @@
 #pragma once
 
+#include <Lilypad/Core/Types.h>
+#include <Lilypad/Utils/Likely.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <format>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <string_view>
+
 namespace lilypad::log
 {
 

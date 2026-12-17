@@ -1,5 +1,14 @@
 #pragma once
 
+#include <Lilypad/Core/Types.h>
+#include <Lilypad/Utils/Likely.h>
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <type_traits>
+#include <vector>
+
 #if (defined(__x86_64__) && !defined(__arm64ec__)) || (defined(_M_X64) && !defined(_M_ARM64EC)) || defined(__i386__) || defined(_M_IX86) || defined(__e2k__)
 #define LILYPAD_ARCH_X86
 #if defined(__x86_64__) || defined(_M_X64) || defined(__e2k__)
