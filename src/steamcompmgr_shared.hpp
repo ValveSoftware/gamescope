@@ -16,7 +16,7 @@ class CVulkanTexture;
 
 struct PooledImage_t
 {
-	gamescope::OwningRc<CVulkanTexture> pTexture;
+	gamescope::PrivateRc<CVulkanTexture> pTexture;
 	// Tracks imported producer fences and completion of writes to this image.
 	std::shared_ptr<gamescope::CTimeline> pReleaseTimeline;
 	uint64_t ulLastPoint = 0ul;

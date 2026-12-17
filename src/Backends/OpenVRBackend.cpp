@@ -471,7 +471,7 @@ namespace gamescope
         bool m_bHideLaserIntersection = false;
 
         // Composite targets, a shared rotation would recycle an image another connector still shows. Steamcompmgr thread only.
-        std::vector<gamescope::OwningRc<CVulkanTexture>> m_pCompositeImages;
+        std::vector<gamescope::PrivateRc<CVulkanTexture>> m_pCompositeImages;
         uint32_t m_uNextCompositeImage = 0;
         bool m_bWarnedCompositeExhaustion = false;
 
@@ -787,7 +787,7 @@ namespace gamescope
 			return std::make_shared<BackendBlob>( data );
 		}
 
-		virtual OwningRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override
+		virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override
 		{
             return new COpenVRFb{ this, pDmaBuf };
 		}
@@ -1605,7 +1605,7 @@ namespace gamescope
 
         wlserver_input_method *m_pIME = nullptr;
 
-        OwningRc<CVulkanTexture> m_pBlackTexture;
+        PrivateRc<CVulkanTexture> m_pBlackTexture;
 
         std::atomic<int> m_nOverlaysVisible = { 0 };
 
@@ -1836,7 +1836,7 @@ namespace gamescope
         // Round robin so a slot rests as long as possible, SteamVR can still be sampling a freed one.
         for ( size_t i = 0; i < m_pCompositeImages.size(); i++ )
         {
-            gamescope::OwningRc<CVulkanTexture> &pImage =
+            gamescope::PrivateRc<CVulkanTexture> &pImage =
                 m_pCompositeImages[ ( m_uNextCompositeImage + i ) % m_pCompositeImages.size() ];
             if ( !pImage->IsInUse() )
             {
@@ -1848,7 +1848,7 @@ namespace gamescope
         // The target, the plane's queued and visible pair, and one resting.
         if ( m_pCompositeImages.size() < 4 )
         {
-            gamescope::OwningRc<CVulkanTexture> pTexture = new CVulkanTexture();
+            gamescope::PrivateRc<CVulkanTexture> pTexture = new CVulkanTexture();
 
             CVulkanTexture::createFlags imageFlags;
             imageFlags.bFlippable = true;

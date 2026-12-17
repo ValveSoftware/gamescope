@@ -690,7 +690,7 @@ namespace gamescope
 
         virtual std::shared_ptr<BackendBlob> CreateBackendBlob( const std::type_info &type, std::span<const uint8_t> data ) override;
 
-        virtual OwningRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override;
+        virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override;
         virtual bool UsesModifiers() const override;
         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override;
 
@@ -825,8 +825,8 @@ namespace gamescope
 		wl_region *m_pEmptyRegion = nullptr;
         wl_region *m_pFullRegion = nullptr;
         Rc<CWaylandFb> m_BlackFb;
-        OwningRc<CWaylandFb> m_pOwnedBlackFb;
-        OwningRc<CVulkanTexture> m_pBlackTexture;
+        PrivateRc<CWaylandFb> m_pOwnedBlackFb;
+        PrivateRc<CVulkanTexture> m_pBlackTexture;
         wp_presentation *m_pPresentation = nullptr;
         frog_color_management_factory_v1 *m_pFrogColorMgmtFactory = nullptr;
         wp_color_manager_v1 *m_pWPColorManager = nullptr;
@@ -981,7 +981,7 @@ namespace gamescope
         if ( !m_bCompositorAcquired )
         {
             m_bCompositorAcquired = true;
-            IncRef();
+            AddRef();
         }
     }
 
@@ -993,7 +993,7 @@ namespace gamescope
         if ( m_bCompositorAcquired )
         {
             m_bCompositorAcquired = false;
-            DecRef();
+            Release();
         }
         else
         {
@@ -2289,7 +2289,7 @@ namespace gamescope
         return std::make_shared<BackendBlob>( data );
     }
 
-    OwningRc<IBackendFb> CWaylandBackend::ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf )
+    PrivateRc<IBackendFb> CWaylandBackend::ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf )
     {
         zwp_linux_buffer_params_v1 *pBufferParams = zwp_linux_dmabuf_v1_create_params( m_pLinuxDmabuf );
         if ( !pBufferParams )

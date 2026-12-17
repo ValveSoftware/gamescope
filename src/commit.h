@@ -1,6 +1,5 @@
 #include "steamcompmgr_shared.hpp"
 #include "WaylandServer/WaylandServerLegacy.h"
-#include "Utils/NonCopyable.h"
 
 #include <memory>
 #include <optional>
@@ -19,7 +18,7 @@ struct UpscaledTexture_t
 	VkColorSpaceKHR colorspace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 };
 
-struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable, public gamescope::NonCopyable
+struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable
 {
 	commit_t();
     ~commit_t();

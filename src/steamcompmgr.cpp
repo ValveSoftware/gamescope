@@ -771,7 +771,7 @@ bool set_color_mgmt_enabled( bool bEnabled )
 	return true;
 }
 
-static gamescope::OwningRc<CVulkanTexture> s_MuraCorrectionImage[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT];
+static gamescope::PrivateRc<CVulkanTexture> s_MuraCorrectionImage[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT];
 static std::shared_ptr<gamescope::BackendBlob> s_MuraCTMBlob[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT];
 static float g_flMuraScale = 1.0f;
 static bool g_bMuraCompensationDisabled = false;
@@ -1867,21 +1867,21 @@ import_commit (
 		commit->fifo = false;
 	}
 
-	if ( gamescope::OwningRc<CVulkanTexture> pTexture = s_BufferMemos.LookupVulkanTexture( buf ) )
+	if ( gamescope::PrivateRc<CVulkanTexture> pTexture = s_BufferMemos.LookupVulkanTexture( buf ) )
 	{
-		// Going from OwningRc -> Rc now.
+		// Going from PrivateRc -> Rc now.
 		commit->vulkanTex = pTexture;
 		return commit;
 	}
 
 	struct wlr_dmabuf_attributes dmabuf = {0};
-	gamescope::OwningRc<gamescope::IBackendFb> pBackendFb;
+	gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb;
 	if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
 	{
 		pBackendFb = GetBackend()->ImportDmabufToBackend( &dmabuf );
 	}
 
-	gamescope::OwningRc<CVulkanTexture> pOwnedTexture = vulkan_create_texture_from_wlr_buffer( buf, std::move( pBackendFb ) );
+	gamescope::PrivateRc<CVulkanTexture> pOwnedTexture = vulkan_create_texture_from_wlr_buffer( buf, std::move( pBackendFb ) );
 
 	if ( pOwnedTexture == nullptr ) {
 		// Failed to create Vulkan texture from Wayland buffer for some reason.
@@ -2785,7 +2785,7 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 	if ( !tex || !tex->buf )
 		return;
 
-	gamescope::OwningRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( tex->buf );
+	gamescope::PrivateRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( tex->buf );
 	if ( !pTex )
 		return;
 
@@ -9202,7 +9202,7 @@ static PooledImage_t *GetPooledImage( std::vector<PooledImage_t> &images, size_t
 	if ( !pTimeline )
 		return nullptr;
 
-	gamescope::OwningRc<CVulkanTexture> pTexture = new CVulkanTexture();
+	gamescope::PrivateRc<CVulkanTexture> pTexture = new CVulkanTexture();
 	if ( !pTexture->BInit( uWidth, uHeight, 1, uDrmFormat, imageFlags ) )
 		return nullptr;
 
@@ -9717,11 +9717,11 @@ static void check_new_non_toplevel_res()
 		if ( !s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
 		{
 			struct wlr_dmabuf_attributes dmabuf = {};
-			gamescope::OwningRc<gamescope::IBackendFb> pBackendFb;
+			gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb;
 			if ( wlr_buffer_get_dmabuf( import.buf.get(), &dmabuf ) )
 				pBackendFb = GetBackend()->ImportDmabufToBackend( &dmabuf );
 
-			gamescope::OwningRc<CVulkanTexture> pTex =
+			gamescope::PrivateRc<CVulkanTexture> pTex =
 				vulkan_create_texture_from_wlr_buffer( import.buf.get(), std::move( pBackendFb ) );
 			if ( pTex )
 				s_BufferMemos.MemoizeBuffer( import.buf.get(), std::move( pTex ) );
@@ -9729,7 +9729,7 @@ static void check_new_non_toplevel_res()
 
 		if ( import.pReleasePoint )
 		{
-			if ( gamescope::OwningRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
+			if ( gamescope::PrivateRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
 			{
 				if ( gamescope::IBackendFb *pBackendFb = pTex->GetBackendFb() )
 					pBackendFb->SetReleasePoint( import.pReleasePoint );

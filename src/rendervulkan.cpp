@@ -2117,7 +2117,7 @@ static VkImageViewType VulkanImageTypeToViewType(VkImageType type)
 	}
 }
 
-bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uint32_t drmFormat, createFlags flags, wlr_dmabuf_attributes *pDMA /* = nullptr */,  uint32_t contentWidth /* = 0 */, uint32_t contentHeight /* =  0 */, CVulkanTexture *pExistingImageToReuseMemory, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb )
+bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uint32_t drmFormat, createFlags flags, wlr_dmabuf_attributes *pDMA /* = nullptr */,  uint32_t contentWidth /* = 0 */, uint32_t contentHeight /* =  0 */, CVulkanTexture *pExistingImageToReuseMemory, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb )
 {
 	m_pBackendFb = std::move( pBackendFb );
 	m_drmFormat = drmFormat;
@@ -2780,24 +2780,24 @@ bool CVulkanTexture::BInitFromSwapchain( VkImage image, uint32_t width, uint32_t
 	return true;
 }
 
-uint32_t CVulkanTexture::IncRef()
+uint32_t CVulkanTexture::AddRef()
 {
-	uint32_t uRefCount = gamescope::RcObject::IncRef();
+	uint32_t uRefCount = gamescope::RcObjectOverridable::AddRef();
 	if ( m_pBackendFb && !uRefCount )
 	{
-		m_pBackendFb->IncRef();
+		m_pBackendFb->AddRef();
 	}
 	return uRefCount;
 }
-uint32_t CVulkanTexture::DecRef()
+uint32_t CVulkanTexture::Release()
 {
-	// Need to pull it out as we could be destroyed in DecRef.
+	// Need to pull it out as we could be destroyed in Release.
 	gamescope::IBackendFb *pBackendFb = m_pBackendFb.get();
 
-	uint32_t uRefCount = gamescope::RcObject::DecRef();
+	uint32_t uRefCount = gamescope::RcObjectOverridable::Release();
 	if ( pBackendFb && !uRefCount )
 	{
-		pBackendFb->DecRef();
+		pBackendFb->Release();
 	}
 	return uRefCount;
 }
@@ -3252,14 +3252,14 @@ gamescope::Rc<CVulkanTexture> vulkan_get_hacky_blank_texture()
 	return g_output.temporaryHackyBlankImage.get();
 }
 
-gamescope::OwningRc<CVulkanTexture> vulkan_create_flat_texture( uint32_t width, uint32_t height, uint8_t r, uint8_t g, uint8_t b, uint8_t a )
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_flat_texture( uint32_t width, uint32_t height, uint8_t r, uint8_t g, uint8_t b, uint8_t a )
 {
 	CVulkanTexture::createFlags flags;
 	flags.bFlippable = true;
 	flags.bSampled = true;
 	flags.bTransferDst = true;
 
-	gamescope::OwningRc<CVulkanTexture> texture = new CVulkanTexture();
+	gamescope::PrivateRc<CVulkanTexture> texture = new CVulkanTexture();
 	bool bRes = texture->BInit( width, height, 1u, VulkanFormatToDRM( VK_FORMAT_B8G8R8A8_UNORM ), flags );
 	if ( !bRes )
 		return nullptr;
@@ -3274,7 +3274,7 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_flat_texture( uint32_t width, 
 	return texture;
 }
 
-gamescope::OwningRc<CVulkanTexture> vulkan_create_debug_blank_texture()
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_debug_blank_texture()
 {
 	// To match Steam's scaling, which is capped at 1080p
 	int width = std::min<int>( g_nOutputWidth, 1920 );
@@ -3546,7 +3546,7 @@ bool vulkan_ensure_8bpc_output_images()
 	pOutput->outputImages8bpc.clear();
 	for ( uint32_t i = 0; i < 3; i++ )
 	{
-		gamescope::OwningRc<CVulkanTexture> pImage = new CVulkanTexture();
+		gamescope::PrivateRc<CVulkanTexture> pImage = new CVulkanTexture();
 		if ( !pImage->BInit( uOutputWidth, uOutputHeight, 1u, uDRMFormat, outputImageflags ) )
 		{
 			vk_log.errorf( "failed to allocate 8-bit output images" );
@@ -3815,9 +3815,9 @@ bool vulkan_init( VkInstance instance, VkSurfaceKHR surface )
 	return true;
 }
 
-gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wlr_dmabuf_attributes *pDMA, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb )
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wlr_dmabuf_attributes *pDMA, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb )
 {
-	gamescope::OwningRc<CVulkanTexture> pTex = new CVulkanTexture();
+	gamescope::PrivateRc<CVulkanTexture> pTex = new CVulkanTexture();
 
 	CVulkanTexture::createFlags texCreateFlags;
 	texCreateFlags.bSampled = true;
@@ -3832,9 +3832,9 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wl
 	return pTex;
 }
 
-gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_bits( uint32_t width, uint32_t height, uint32_t contentWidth, uint32_t contentHeight, uint32_t drmFormat, CVulkanTexture::createFlags texCreateFlags, void *bits )
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_bits( uint32_t width, uint32_t height, uint32_t contentWidth, uint32_t contentHeight, uint32_t drmFormat, CVulkanTexture::createFlags texCreateFlags, void *bits )
 {
-	gamescope::OwningRc<CVulkanTexture> pTex = new CVulkanTexture();
+	gamescope::PrivateRc<CVulkanTexture> pTex = new CVulkanTexture();
 
 	texCreateFlags.bSampled = true;
 	texCreateFlags.bTransferDst = true;
@@ -4492,7 +4492,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 
 			if (pipeline != nullptr)
 			{
-				uint64_t seq = pipeline->execute(frameInfo->layers.get( 0 ).tex, &frameInfo->layers.get( 0 ).tex);
+				uint64_t seq = pipeline->execute(frameInfo->layers.get( 0 ).tex, std::addressof( frameInfo->layers.get( 0 ).tex ));
 				g_device.wait(seq);
 			}
 		}
@@ -4918,7 +4918,7 @@ struct wlr_renderer *vulkan_renderer_create( void )
 	return &renderer->base;
 }
 
-gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb )
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb )
 {
 
 	struct wlr_dmabuf_attributes dmabuf = {0};
@@ -4998,7 +4998,7 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struc
 
 	wlr_buffer_end_data_ptr_access( buf );
 
-	gamescope::OwningRc<CVulkanTexture> pTex = new CVulkanTexture();
+	gamescope::PrivateRc<CVulkanTexture> pTex = new CVulkanTexture();
 	CVulkanTexture::createFlags texCreateFlags;
 	texCreateFlags.bSampled = true;
 	texCreateFlags.bTransferSrc = true;
