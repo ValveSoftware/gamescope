@@ -68,7 +68,10 @@ struct NonToplevelCommit_t
 
 struct wlserver_content_override;
 
-bool wlserver_is_lock_held(void);
+namespace lilypad
+{
+	class WaylandDisplay;
+}
 
 class gamescope_xwayland_server_t
 {
@@ -124,7 +127,10 @@ private:
 	std::vector<ResListEntry_t> wayland_commit_queue;
 };
 
+bool wlserver_is_command_thread(void);
+
 struct wlserver_t {
+	lilypad::WaylandDisplay *wayland_display = nullptr;
 	struct wl_display *display;
 	struct wl_event_loop *event_loop;
 	char wl_display_name[32];
@@ -158,13 +164,13 @@ struct wlserver_t {
 	double mouse_surface_cursorx = 0.0f;
 	double mouse_surface_cursory = 0.0f;
 	bool mouse_constraint_requires_warp = false;
-	bool physical_cursor_move = false;
+	std::atomic<bool> physical_cursor_move = { false };
 	pixman_region32_t confine;
 	std::atomic<struct wlr_pointer_constraint_v1 *> mouse_constraint = { nullptr };
 
 	void SetMouseConstraint( struct wlr_pointer_constraint_v1 *pConstraint )
 	{
-		assert( wlserver_is_lock_held() );
+		assert( wlserver_is_command_thread() );
 		// Set by wlserver only. Read by both wlserver + steamcompmgr with no
 		// need to actually be sequentially consistent.
 		mouse_constraint.store( pConstraint, std::memory_order_relaxed );
@@ -172,7 +178,7 @@ struct wlserver_t {
 
 	struct wlr_pointer_constraint_v1 *GetCursorConstraint() const
 	{
-		assert( wlserver_is_lock_held() );
+		assert( wlserver_is_command_thread() );
 		return mouse_constraint.load( std::memory_order_relaxed );
 	}
 
@@ -283,9 +289,9 @@ bool wlserver_init( void );
 
 void wlserver_run(void);
 
-void wlserver_lock(void);
-void wlserver_unlock(bool flush = true);
-bool wlserver_is_lock_held(void);
+// Stand in for the display's own calls, as Lilypad's macros clash with headers included beside this one.
+void wlserver_emit( std::function<void()> func );
+void wlserver_emit_and_wait( std::function<void()> func );
 
 void wlserver_keyboardfocus( struct wlr_surface *surface, bool bConstrain = true );
 void wlserver_release_layer_keyboard_focus();
@@ -310,7 +316,7 @@ struct ClientCursorImage_t
 	int32_t nHotspotX = 0;
 	int32_t nHotspotY = 0;
 };
-// Neither takes wlserver_lock because callers may hold it. Serial 0 means use XFixes.
+// Both may be called from any thread. Serial 0 means use XFixes.
 uint64_t wlserver_client_cursor_serial();
 ClientCursorImage_t wlserver_client_cursor_image();
 void wlserver_mousemotion( double x, double y, uint32_t time );
@@ -345,7 +351,6 @@ void wlserver_set_output_info( const wlserver_output_info *info );
 gamescope_xwayland_server_t *wlserver_get_xwayland_server( size_t index );
 
 // Offers the given text to Wayland clients as the clipboard.
-// Must be called without the wlserver lock held.
 void wlserver_set_clipboard( const std::string &sContents );
 
 const char *wlserver_get_wl_display_name( void );
