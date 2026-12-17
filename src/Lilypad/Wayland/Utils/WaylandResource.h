@@ -77,6 +77,9 @@ namespace lilypad
 		template <typename T>
 		static T *FromWlResource(wl_resource *resource)
 		{
+			if (!resource)
+				return nullptr;
+
 			T *object = reinterpret_cast<T*>(wl_resource_get_user_data(resource));
 			return object;
 		}
@@ -97,10 +100,16 @@ namespace lilypad
 			if (!CheckAllocation(object, client))
 				return nullptr;
 
-			wl_resource_set_implementation(resource, &T::Implementation, object,
+			const void *implementation = nullptr;
+			if constexpr (requires { T::Implementation; })
+				implementation = &T::Implementation;
+
+			wl_resource_set_implementation(resource, implementation, object,
 			[] (wl_resource *resource)
 			{
 				T *object = WaylandResource::FromWlResource<T>(resource);
+				if (!object)
+					return;
 				object->OnResourceDestroyed();
 				assert(object->m_resource == resource);
 				object->m_resource = nullptr;

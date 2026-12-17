@@ -31,7 +31,7 @@ namespace lilypad
 
         WaylandDisplay *GetDisplay() const { return m_display; }
         wl_client *GetWlClient() { return m_client; }
-    
+
     private:
         WaylandDisplay *m_display = nullptr;
         wl_client* m_client = nullptr;

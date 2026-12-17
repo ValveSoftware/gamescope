@@ -20,34 +20,35 @@ namespace lilypad
 	class WaylandGlobal : public RcObject
 	{
 	public:
-	    WaylandGlobal(wl_global *global)
-			: m_global{ global }
+	    using BindFunc = std::function<void(wl_client *, u32, u32)>;
+
+	    WaylandGlobal(BindFunc bind)
+			: m_bind{ std::move(bind) }
 		{
 		}
 
-		template <typename T>
-	    static WaylandGlobal *Create(wl_display *display)
+		wl_global *GetWlGlobal() const { return m_global.get(); }
+
+		template <typename T, typename... Args>
+	    static WaylandGlobal *Create(wl_display *display, Args... args)
 		{
-    		wl_global *global = wl_global_create(display, T::Interface, T::Version, nullptr,
-          		[](struct wl_client *client, void *data, u32 version, u32 id)
-          		{
-         			WaylandGlobal *protocol = reinterpret_cast<WaylandGlobal *>(data);
-         			protocol->Bind<T>(client, version, id);
-          		});
-            assert( global );
-            WaylandGlobal *object = new WaylandGlobal{ global };
-            wl_global_set_user_data(global, object);
+            WaylandGlobal *object = new WaylandGlobal{ [=](wl_client *client, u32 version, u32 id)
+            {
+                WaylandResource::Create<T>(client, version, id, args...);
+            } };
+            object->m_global = wl_global_create(display, T::Interface, T::Version, object,
+                [](struct wl_client *client, void *data, u32 version, u32 id)
+                {
+                    WaylandGlobal *protocol = reinterpret_cast<WaylandGlobal *>(data);
+                    protocol->m_bind(client, version, id);
+                });
+            assert( object->m_global != nullptr );
 
             return object;
 		}
-
-		template <typename T>
-		void Bind(struct wl_client *client, u32 version, u32 id)
-		{
-			WaylandResource::Create<T>(client, version, id);
-		}
 	private:
 	    DeletePtr<wl_global, wl_global_destroy> m_global;
+	    BindFunc m_bind;
 	};
 
 	template <typename... Types>

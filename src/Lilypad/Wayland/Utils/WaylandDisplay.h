@@ -60,6 +60,9 @@ namespace lilypad
             // Otherwise we will just hit pollin again.
             m_thread.EmitAndWait([this]()
             {
+                if (!m_display)
+                    return;
+
                 int ret = wl_event_loop_dispatch(m_eventLoop, 0);
                 if (ret < 0)
                 {
@@ -75,10 +78,35 @@ namespace lilypad
             m_thread.Emit(std::move(func));
         }
 
+        void EmitAndWait(std::function<void()> func)
+        {
+            // Queued behind the command that is running, it would never run.
+            if (IsCommandThread())
+                func();
+            else
+                m_thread.EmitAndWait(std::move(func));
+        }
+
         void OnService()
         {
-            wl_display_flush_clients(m_display);
+            if (m_display)
+                wl_display_flush_clients(m_display);
         }
+
+        // Commands still run after the display is destroyed.
+        void Destroy()
+        {
+            assert(IsCommandThread());
+
+            wl_display_destroy_clients(m_display);
+            // A global cannot outlive its wl_display.
+            m_protocols.clear();
+            m_display = nullptr;
+            m_eventLoop = nullptr;
+        }
+
+        wl_display *GetWlDisplay() const { return m_display; }
+        wl_event_loop *GetEventLoop() const { return m_eventLoop; }
 
         bool MakeAvailable(const char *prefix = "lilypad")
         {

@@ -48,7 +48,7 @@ namespace lilypad
         {
             m_queue.EmitAndWait(std::move(func));
         }
-        
+
         void Sync()
         {
             EmitAndWait([](){});
@@ -74,7 +74,7 @@ namespace lilypad
 
         std::function<void()> m_onService;
 
-        bool m_running = true;
+        std::atomic<bool> m_running = true;
         std::thread m_thread;
     };
 

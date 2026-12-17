@@ -43,6 +43,7 @@ TEST_CASE( "The last public ref drops the private ref it took", "[rc]" )
         lilypad::Rc<Counted> pCopy = pObject;
         REQUIRE( pObject->GetRefCount() == 2 );
         REQUIRE( pCopy == pObject.get() );
+        REQUIRE( !( pCopy != pObject.get() ) );
     }
     REQUIRE( Counted::s_nDestroyed == 1 );
 }

@@ -1,5 +1,12 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <sys/types.h>
+#include <type_traits>
+
 namespace lilypad
 {
     template <typename To, typename From>

@@ -8,7 +8,7 @@ endforeach
 
 gamescope_tests = executable(
 	'gamescope_tests',
-	unittest_src + ['../src/color_helpers.cpp', '../src/edid.cpp', 'test_color_helpers.cpp', 'test_convar.cpp', 'test_edid.cpp', 'test_focus_placement.cpp', 'test_mangoapp_config.cpp', 'test_mangoapp_control.cpp', 'test_mode_list.cpp', 'test_present_timing_schedule.cpp', 'test_process.cpp', 'test_scanout_transform.cpp', 'test_swapchain_wire.cpp', 'test_upscale.cpp', 'test_utils_commit_queue.cpp', 'test_utils_parsers.cpp', 'test_utils_string.cpp', 'test_utils_vblank_schedule.cpp', 'test_vrclient_detect.cpp', 'test_lilypad_command_thread.cpp', 'test_lilypad_rc.cpp', 'test_lilypad_region.cpp'] + swapchain_client_src + limiter_client_src + [swapchain_server_header],
+	unittest_src + ['../src/color_helpers.cpp', '../src/edid.cpp', 'test_color_helpers.cpp', 'test_convar.cpp', 'test_edid.cpp', 'test_focus_placement.cpp', 'test_mangoapp_config.cpp', 'test_mangoapp_control.cpp', 'test_mode_list.cpp', 'test_present_timing_schedule.cpp', 'test_process.cpp', 'test_scanout_transform.cpp', 'test_swapchain_wire.cpp', 'test_upscale.cpp', 'test_utils_commit_queue.cpp', 'test_utils_parsers.cpp', 'test_utils_string.cpp', 'test_utils_vblank_schedule.cpp', 'test_vrclient_detect.cpp', 'test_lilypad_command_thread.cpp', 'test_lilypad_delete_ptr.cpp', 'test_lilypad_display.cpp', 'test_lilypad_rc.cpp', 'test_lilypad_region.cpp'] + swapchain_client_src + limiter_client_src + [swapchain_server_header],
 	include_directories: [srcdir, sol2_include],
 	dependencies: [catch2_dep, luajit_dep, cap_dep, displayinfo_dep, drm_dep, glm_dep, vulkan_dep, wlroots_dep, dep_wayland, wayland_server, pixman_dep, lilypad_dep],
 	cpp_args: gamescope_cpp_args,
@@ -19,6 +19,8 @@ reaper_test_helper = executable('reaper_test_helper', 'reaper_test_helper.cpp')
 
 test('convar', gamescope_tests, args: ['[convar]'])
 test('lilypad/command_thread', gamescope_tests, args: ['[command_thread]'])
+test('lilypad/delete_ptr', gamescope_tests, args: ['[delete_ptr]'])
+test('lilypad/display', gamescope_tests, args: ['[wayland_display]'])
 test('lilypad/rc', gamescope_tests, args: ['[rc]'])
 test('lilypad/region', gamescope_tests, args: ['[region]'])
 test('color_helpers', gamescope_tests, args: ['[color_helpers]'])

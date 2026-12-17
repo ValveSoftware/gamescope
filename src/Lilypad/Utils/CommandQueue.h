@@ -26,14 +26,19 @@ namespace lilypad
         template <typename Self>
         void EmitAndWait( this Self &self, std::function<void()> func )
         {
-            std::atomic<bool> done = false;
-            self.Emit( [&func, &done]
+            std::mutex mutex;
+            std::condition_variable cond;
+            bool done = false;
+            self.Emit( [&]
             {
                 func();
+                // Notified under the lock, which the waiter needs before it can return and destroy these.
+                std::unique_lock lock{ mutex };
                 done = true;
-                done.notify_one();
+                cond.notify_one();
             } );
-            done.wait( false );
+            std::unique_lock lock{ mutex };
+            cond.wait( lock, [&done] { return done; } );
         }
 
         void Wait()
