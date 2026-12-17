@@ -10,7 +10,7 @@ namespace gamescope
     // CBufferMemo
     /////////////////
 
-    CBufferMemo::CBufferMemo( CBufferMemoizer *pMemoizer, wlr_buffer *pBuffer, OwningRc<CVulkanTexture> pTexture )
+    CBufferMemo::CBufferMemo( CBufferMemoizer *pMemoizer, wlr_buffer *pBuffer, PrivateRc<CVulkanTexture> pTexture )
         : m_pMemoizer{ pMemoizer }
         , m_pBuffer{ pBuffer }
         , m_pVulkanTexture{ std::move( pTexture ) }
@@ -42,7 +42,7 @@ namespace gamescope
     // CBufferMemoizer
     ///////////////////
 
-    OwningRc<CVulkanTexture> CBufferMemoizer::LookupVulkanTexture( wlr_buffer *pBuffer ) const
+    PrivateRc<CVulkanTexture> CBufferMemoizer::LookupVulkanTexture( wlr_buffer *pBuffer ) const
     {
         std::scoped_lock lock{ m_mutBufferMemos };
         auto iter = m_BufferMemos.find( pBuffer );
@@ -52,7 +52,7 @@ namespace gamescope
         return iter->second.GetVulkanTexture();
     }
 
-    void CBufferMemoizer::MemoizeBuffer( wlr_buffer *pBuffer, OwningRc<CVulkanTexture> pTexture )
+    void CBufferMemoizer::MemoizeBuffer( wlr_buffer *pBuffer, PrivateRc<CVulkanTexture> pTexture )
     {
         memo_log.debugf( "Memoizing new buffer: wlr_buffer %p -> texture: %p", pBuffer, pTexture.get() );
 
