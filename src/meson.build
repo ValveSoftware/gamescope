@@ -144,7 +144,7 @@ lilypad_cpp_args = ['-DLILYPAD_MINIMAL']
 lilypad_cpp_std = ['cpp_std=c++23']
 lib_lilypad = static_library(
   'lilypad',
-  ['Lilypad/Core/Convar.cpp', 'Lilypad/Core/Log.cpp', 'Lilypad/Wayland/Core/wl_data_device.cpp', 'Lilypad/Wayland/Core/wl_seat.cpp', 'Lilypad/Wayland/Core/wl_subcompositor.cpp', 'Lilypad/Wayland/LinuxDmabuf/linux_dmabuf_v1.cpp', 'Lilypad/Wayland/WP/wp_presentation.cpp', 'Lilypad/Wayland/WP/zwp_pointer_constraints_v1.cpp', 'Lilypad/Wayland/WP/zwp_relative_pointer_v1.cpp', dmabuf_server_header, pointer_constraints_server_header, presentation_server_header, relative_pointer_server_header],
+  ['Lilypad/Core/Convar.cpp', 'Lilypad/Core/Log.cpp', 'Lilypad/Wayland/Core/wl_data_device.cpp', 'Lilypad/Wayland/Core/wl_seat.cpp', 'Lilypad/Wayland/Core/wl_subcompositor.cpp', 'Lilypad/Wayland/LinuxDmabuf/linux_dmabuf_v1.cpp', 'Lilypad/Wayland/WLR/wlr_layer_shell_v1.cpp', 'Lilypad/Wayland/WP/wp_presentation.cpp', 'Lilypad/Wayland/WP/zwp_pointer_constraints_v1.cpp', 'Lilypad/Wayland/WP/zwp_relative_pointer_v1.cpp', 'Lilypad/Wayland/XDG/xdg_shell.cpp', dmabuf_server_header, layer_shell_server_header, pointer_constraints_server_header, presentation_server_header, relative_pointer_server_header, xdg_shell_server_header],
   cpp_args: lilypad_cpp_args + ['-include', 'Lilypad/Core/Pch.h'],
   # Asked for again, as drm_dep is not looked up when the DRM backend is off.
   dependencies: [dependency('libdrm'), wayland_server, pixman_dep, xkbcommon],
@@ -153,7 +153,7 @@ lib_lilypad = static_library(
 lilypad_dep = declare_dependency(
   link_whole: lib_lilypad,
   compile_args: lilypad_cpp_args,
-  sources: [dmabuf_server_header, pointer_constraints_server_header, presentation_server_header, relative_pointer_server_header],
+  sources: [dmabuf_server_header, layer_shell_server_header, pointer_constraints_server_header, presentation_server_header, relative_pointer_server_header, xdg_shell_server_header],
   include_directories: include_directories('.'),
 )
 
