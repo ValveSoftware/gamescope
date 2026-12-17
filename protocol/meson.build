@@ -79,6 +79,12 @@ foreach xml : protocols
 		swapchain_client_src = [code, client_header]
 	elif name == 'gamescope-limiter'
 		limiter_client_src = [code, client_header]
+	elif name == 'linux-dmabuf-v1'
+		dmabuf_server_header = server_header
+		dmabuf_client_src = [code, client_header]
+	elif name == 'presentation-time'
+		presentation_server_header = server_header
+		presentation_client_src = [code, client_header]
 	endif
 	protocols_server_src += [code, server_header]
 	protocols_client_src += [code, client_header]

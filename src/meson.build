@@ -144,13 +144,16 @@ lilypad_cpp_args = ['-DLILYPAD_MINIMAL']
 lilypad_cpp_std = ['cpp_std=c++23']
 lib_lilypad = static_library(
   'lilypad',
-  ['Lilypad/Core/Convar.cpp', 'Lilypad/Core/Log.cpp'],
+  ['Lilypad/Core/Convar.cpp', 'Lilypad/Core/Log.cpp', 'Lilypad/Wayland/Core/wl_subcompositor.cpp', 'Lilypad/Wayland/LinuxDmabuf/linux_dmabuf_v1.cpp', 'Lilypad/Wayland/WP/wp_presentation.cpp', dmabuf_server_header, presentation_server_header],
   cpp_args: lilypad_cpp_args + ['-include', 'Lilypad/Core/Pch.h'],
+  # Asked for again, as drm_dep is not looked up when the DRM backend is off.
+  dependencies: [dependency('libdrm'), wayland_server, pixman_dep],
   override_options: lilypad_cpp_std,
 )
 lilypad_dep = declare_dependency(
   link_whole: lib_lilypad,
   compile_args: lilypad_cpp_args,
+  sources: [dmabuf_server_header, presentation_server_header],
   include_directories: include_directories('.'),
 )
 

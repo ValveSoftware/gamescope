@@ -60,6 +60,13 @@ namespace lilypad
     using usize = size_t;
     using isize = ssize_t;
 
+    constexpr i32 ClampI32(i64 value)
+    {
+        constexpr i64 minVal = std::numeric_limits<i32>::min();
+        constexpr i64 maxVal = std::numeric_limits<i32>::max();
+        return static_cast<i32>(value < minVal ? minVal : value > maxVal ? maxVal : value);
+    }
+
     template <typename T>
     using Limits = std::numeric_limits<T>;
 

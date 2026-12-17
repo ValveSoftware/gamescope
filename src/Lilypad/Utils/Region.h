@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -32,7 +33,11 @@ namespace lilypad
 
         Region(i32 x, i32 y, u32 width, u32 height)
         {
-            pixman_region32_init_rect(&m_region, x, y, width, height);
+            i64 maxWidth = i64(INT32_MAX) - i64(x);
+            i64 maxHeight = i64(INT32_MAX) - i64(y);
+            u32 clampedWidth = maxWidth <= 0 ? 0u : static_cast<u32>(std::min<u64>(width, static_cast<u64>(maxWidth)));
+            u32 clampedHeight = maxHeight <= 0 ? 0u : static_cast<u32>(std::min<u64>(height, static_cast<u64>(maxHeight)));
+            pixman_region32_init_rect(&m_region, x, y, clampedWidth, clampedHeight);
         }
 
         Region(std::span<Box> boxes)
