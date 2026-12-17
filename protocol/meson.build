@@ -85,6 +85,12 @@ foreach xml : protocols
 	elif name == 'presentation-time'
 		presentation_server_header = server_header
 		presentation_client_src = [code, client_header]
+	elif name == 'pointer-constraints-unstable-v1'
+		pointer_constraints_server_header = server_header
+		pointer_constraints_client_src = [code, client_header]
+	elif name == 'relative-pointer-unstable-v1'
+		relative_pointer_server_header = server_header
+		relative_pointer_client_src = [code, client_header]
 	endif
 	protocols_server_src += [code, server_header]
 	protocols_client_src += [code, client_header]
