@@ -79,9 +79,7 @@ public:
 
 	void hide()
 	{
-		wlserver_lock();
-		wlserver_mousehide();
-		wlserver_unlock( false );
+		wlserver_emit_and_wait( [&] { wlserver_mousehide(); } );
 		checkSuspension();
 	}
 
@@ -109,7 +107,7 @@ private:
 	bool m_bConstrained = false;
 	int m_hotspotX = 0, m_hotspotY = 0;
 
-	gamescope::OwningRc<CVulkanTexture> m_texture;
+	gamescope::PrivateRc<CVulkanTexture> m_texture;
 	bool m_dirty;
 	uint64_t m_ulLastConnectorId = 0;
 	uint64_t m_ulImageSerial = 0;

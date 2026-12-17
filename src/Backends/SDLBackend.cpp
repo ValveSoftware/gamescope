@@ -153,7 +153,7 @@ namespace gamescope
 
 		virtual std::shared_ptr<BackendBlob> CreateBackendBlob( const std::type_info &type, std::span<const uint8_t> data ) override;
 
-        virtual OwningRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override;
+        virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override;
 		virtual bool UsesModifiers() const override;
 		virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override;
 
@@ -481,7 +481,7 @@ namespace gamescope
 		return std::make_shared<BackendBlob>( data );
 	}
 
-	OwningRc<IBackendFb> CSDLBackend::ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf )
+	PrivateRc<IBackendFb> CSDLBackend::ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf )
 	{
 		return new CBaseBackendFb();
 	}
@@ -701,21 +701,16 @@ namespace gamescope
 					{
 						if ( g_bWindowFocused )
 						{
-							wlserver_lock();
-							wlserver_mousemotion( event.motion.xrel, event.motion.yrel, fake_timestamp );
-							wlserver_unlock();
+							wlserver_emit( [nDx = event.motion.xrel, nDy = event.motion.yrel, uTime = fake_timestamp] { wlserver_mousemotion( nDx, nDy, uTime ); } );
 						}
 					}
 					else
 					{
-						wlserver_lock();
-						wlserver_touchmotion(
-							event.motion.x / float(g_nOutputWidthPts),
-							event.motion.y / float(g_nOutputHeightPts),
-							0,
-							fake_timestamp );
-						wlserver_touchframe();
-						wlserver_unlock();
+						wlserver_emit( [flX = event.motion.x / float(g_nOutputWidthPts), flY = event.motion.y / float(g_nOutputHeightPts), uTime = fake_timestamp]
+						{
+							wlserver_touchmotion( flX, flY, 0, uTime );
+							wlserver_touchframe();
+						} );
 					}
 				}
 				break;
@@ -723,46 +718,46 @@ namespace gamescope
 				case SDL_MOUSEBUTTONDOWN:
 				case SDL_MOUSEBUTTONUP:
 				{
-					wlserver_lock();
-					wlserver_mousebutton( SDLButtonToLinuxButton( event.button.button ),
-										event.button.state == SDL_PRESSED,
-										fake_timestamp );
-					wlserver_unlock();
+					wlserver_emit( [nButton = SDLButtonToLinuxButton( event.button.button ), bPress = event.button.state == SDL_PRESSED, uTime = fake_timestamp]
+					{
+						wlserver_mousebutton( nButton, bPress, uTime );
+					} );
 				}
 				break;
 
 				case SDL_MOUSEWHEEL:
 				{
-					wlserver_lock();
-					wlserver_mousewheel( -event.wheel.x, -event.wheel.y, fake_timestamp );
-					wlserver_unlock();
+					wlserver_emit( [nX = -event.wheel.x, nY = -event.wheel.y, uTime = fake_timestamp] { wlserver_mousewheel( nX, nY, uTime ); } );
 				}
 				break;
 
 				case SDL_FINGERMOTION:
 				{
-					wlserver_lock();
-					wlserver_touchmotion( event.tfinger.x, event.tfinger.y, event.tfinger.fingerId, fake_timestamp );
-					wlserver_touchframe();
-					wlserver_unlock();
+					wlserver_emit( [finger = event.tfinger, uTime = fake_timestamp]
+					{
+						wlserver_touchmotion( finger.x, finger.y, finger.fingerId, uTime );
+						wlserver_touchframe();
+					} );
 				}
 				break;
 
 				case SDL_FINGERDOWN:
 				{
-					wlserver_lock();
-					wlserver_touchdown( event.tfinger.x, event.tfinger.y, event.tfinger.fingerId, fake_timestamp );
-					wlserver_touchframe();
-					wlserver_unlock();
+					wlserver_emit( [finger = event.tfinger, uTime = fake_timestamp]
+					{
+						wlserver_touchdown( finger.x, finger.y, finger.fingerId, uTime );
+						wlserver_touchframe();
+					} );
 				}
 				break;
 
 				case SDL_FINGERUP:
 				{
-					wlserver_lock();
-					wlserver_touchup( event.tfinger.fingerId, fake_timestamp );
-					wlserver_touchframe();
-					wlserver_unlock();
+					wlserver_emit( [finger = event.tfinger, uTime = fake_timestamp]
+					{
+						wlserver_touchup( finger.fingerId, uTime );
+						wlserver_touchframe();
+					} );
 				}
 				break;
 
@@ -843,9 +838,7 @@ namespace gamescope
 					if ( event.key.repeat )
 						break;
 
-					wlserver_lock();
-					wlserver_key( key, event.type == SDL_KEYDOWN, fake_timestamp );
-					wlserver_unlock();
+					wlserver_emit( [key, bPress = event.type == SDL_KEYDOWN, uTime = fake_timestamp] { wlserver_key( key, bPress, uTime ); } );
 				}
 				break;
 

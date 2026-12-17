@@ -21,14 +21,14 @@ namespace gamescope
     class CBufferMemo
     {
     public:
-        CBufferMemo( CBufferMemoizer *pMemoizer, wlr_buffer *pBuffer, OwningRc<CVulkanTexture> pTexture );
+        CBufferMemo( CBufferMemoizer *pMemoizer, wlr_buffer *pBuffer, PrivateRc<CVulkanTexture> pTexture );
         ~CBufferMemo();
 
         void Finalize();
 
         CBufferMemoizer *GetMemoizer() const { return m_pMemoizer; }
 
-        const OwningRc<CVulkanTexture> &GetVulkanTexture() const { return m_pVulkanTexture; }
+        const PrivateRc<CVulkanTexture> &GetVulkanTexture() const { return m_pVulkanTexture; }
 
         void OnBufferDestroyed( void *pUserData );
     private:
@@ -36,19 +36,17 @@ namespace gamescope
         wlr_buffer *m_pBuffer = nullptr;
         wl_listener m_DeleteListener = WAYLAND_LISTENER( m_DeleteListener, OnBufferDestroyed );
 
-        // OwningRc to have a private reference:
-        // So we can keep the CVulkanTexture, as public references
-        // determine when we give the texture/buffer back to the app.
-        OwningRc<CVulkanTexture> m_pVulkanTexture;
+        // Private, as public references decide when the buffer goes back to the app.
+        PrivateRc<CVulkanTexture> m_pVulkanTexture;
     };
 
     class CBufferMemoizer
     {
     public:
-        // Must return an OwningRc for the locking to make sense and not deadlock.
-        OwningRc<CVulkanTexture> LookupVulkanTexture( wlr_buffer *pBuffer ) const;
+        // Must return a PrivateRc for the locking to make sense and not deadlock.
+        PrivateRc<CVulkanTexture> LookupVulkanTexture( wlr_buffer *pBuffer ) const;
 
-        void MemoizeBuffer( wlr_buffer *pBuffer, OwningRc<CVulkanTexture> pTexture );
+        void MemoizeBuffer( wlr_buffer *pBuffer, PrivateRc<CVulkanTexture> pTexture );
         void UnmemoizeBuffer( wlr_buffer *pBuffer );
     private:
         mutable std::mutex m_mutBufferMemos;

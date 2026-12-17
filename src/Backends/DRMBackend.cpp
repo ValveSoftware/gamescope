@@ -767,12 +767,13 @@ static constexpr uint32_t s_kSteamDeckOLEDRates[] =
 
 void update_connector_display_info_wl(struct drm_t *drm)
 {
-	wlserver_lock();
-	for ( const auto &control : wlserver.gamescope_controls )
+	wlserver_emit_and_wait( [&]
 	{
-		wlserver_send_gamescope_control( control );
-	}
-	wlserver_unlock();
+		for ( const auto &control : wlserver.gamescope_controls )
+		{
+			wlserver_send_gamescope_control( control );
+		}
+	} );
 }
 
 inline uint64_t drm_calc_s31_32(float val)
@@ -1552,9 +1553,7 @@ static bool setup_best_connector(struct drm_t *drm, bool force, bool initial)
 		const struct wlserver_output_info wlserver_output_info = {
 			.description = k_pszVirtualScreenName,
 		};
-		wlserver_lock();
-		wlserver_set_output_info(&wlserver_output_info);
-		wlserver_unlock();
+		wlserver_emit_and_wait( [&] { wlserver_set_output_info(&wlserver_output_info); } );
 		update_connector_display_info_wl( drm );
 		return true;
 	}
@@ -1612,9 +1611,7 @@ static bool setup_best_connector(struct drm_t *drm, bool force, bool initial)
 		.phys_width = (int) best->GetModeConnector()->mmWidth,
 		.phys_height = (int) best->GetModeConnector()->mmHeight,
 	};
-	wlserver_lock();
-	wlserver_set_output_info(&wlserver_output_info);
-	wlserver_unlock();
+	wlserver_emit_and_wait( [&] { wlserver_set_output_info(&wlserver_output_info); } );
 
 	if (!initial)
 	{
@@ -2105,9 +2102,9 @@ void finish_drm(struct drm_t *drm)
 	g_DRM.fd = -1;
 }
 
-gamescope::OwningRc<gamescope::IBackendFb> drm_fbid_from_dmabuf( struct drm_t *drm, struct wlr_dmabuf_attributes *dma_buf )
+gamescope::PrivateRc<gamescope::IBackendFb> drm_fbid_from_dmabuf( struct drm_t *drm, struct wlr_dmabuf_attributes *dma_buf )
 {
-	gamescope::OwningRc<gamescope::IBackendFb> pBackendFb;
+	gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb;
 	uint32_t fb_id = 0;
 
 	if ( !wlr_drm_format_set_has( &drm->formats, dma_buf->format, dma_buf->modifier ) )
@@ -5504,7 +5501,7 @@ namespace gamescope
 			return std::make_shared<BackendBlob>( data, uBlob, true );
 		}
 
-		virtual OwningRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override
+		virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override
 		{
 			return drm_fbid_from_dmabuf( &g_DRM, pDmaBuf );
 		}

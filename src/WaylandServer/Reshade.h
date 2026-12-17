@@ -1,6 +1,8 @@
 #pragma once
 
-#include "WaylandProtocol.h"
+#include <Lilypad/Core/Pch.h>
+#include <Lilypad/Wayland/Utils/WaylandProtocol.h>
+#include "WaylandDecls.h"
 
 #include "gamescope-reshade-protocol.h"
 #include "reshade_effect_manager.hpp"
@@ -9,7 +11,7 @@
 
 namespace gamescope::WaylandServer
 {
-	class CReshadeManager : public CWaylandResource
+	class CReshadeManager : public WaylandResource
 	{
 	public:
 		WL_PROTO_DEFINE( gamescope_reshade, 1 );
@@ -48,11 +50,11 @@ namespace gamescope::WaylandServer
 
 	const struct gamescope_reshade_interface CReshadeManager::Implementation =
 	{
-		.destroy = WL_PROTO_DESTROY(),
-		.set_effect = WL_PROTO( CReshadeManager, SetEffect ),
-		.enable_effect = WL_PROTO( CReshadeManager, EnableEffect ),
-		.set_uniform_variable = WL_PROTO( CReshadeManager, SetUniformVariable ),
-		.disable_effect = WL_PROTO( CReshadeManager, DisableEffect )
+		WL_PROTO_DESTROY( destroy ),
+		WL_PROTO( CReshadeManager, set_effect, SetEffect ),
+		WL_PROTO( CReshadeManager, enable_effect, EnableEffect ),
+		WL_PROTO( CReshadeManager, set_uniform_variable, SetUniformVariable ),
+		WL_PROTO( CReshadeManager, disable_effect, DisableEffect )
 	};
 
 }
