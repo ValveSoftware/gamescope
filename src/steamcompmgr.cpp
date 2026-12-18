@@ -310,6 +310,8 @@ gamescope::ConVar<bool> cv_adaptive_sync_idle_hold( "adaptive_sync_idle_hold", t
 gamescope::ConVar<bool> cv_upscale_preemptive( "upscale_preemptive", true, "Allow pre-emptive upscaling" );
 gamescope::ConVar<bool> cv_upscale_preemptive_debug_force_sync( "upscale_preemptive_debug_force_sync", false, "Force synchronize pre-emptive upscaling" );
 
+gamescope::ConVar<bool> cv_allm( "allm", true, "Whether or not Auto Low Latency Mode (ALLM) is enabled if available." );
+
 uint64_t g_SteamCompMgrLimitedAppRefreshCycle = 16'666'666;
 uint64_t g_SteamCompMgrAppRefreshCycle = 16'666'666;
 
@@ -3103,6 +3105,7 @@ static void paint_pipewire()
 	frameInfo.applyOutputColorMgmt = true;
 	frameInfo.outputEncodingEOTF   = EOTF_Gamma22;
 	frameInfo.allowVRR             = false;
+	frameInfo.allowALLM            = false;
 	frameInfo.bFadingOut           = false;
 
 	const UpscaleSettings_t upscaleSettings = GetUpscaleSettings(
@@ -3458,6 +3461,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 	frameInfo.applyOutputColorMgmt = g_ColorMgmt.pending.enabled;
 	frameInfo.outputEncodingEOTF = g_ColorMgmt.pending.outputEncodingEOTF;
 	frameInfo.allowVRR = cv_adaptive_sync;
+	frameInfo.allowALLM = cv_allm;
 	frameInfo.bRepeatFrame = bRepeatFrame;
 	frameInfo.bFadingOut = fadingOut;
 	frameInfo.eUpscaleFilter = pFocus->eUpscaleFilter;
