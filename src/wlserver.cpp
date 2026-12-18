@@ -2717,6 +2717,7 @@ static void wlserver_read_client_cursor()
 			{
 				image.nWidth = pTex->buf->width;
 				image.nHeight = pTex->buf->height;
+				image.nBufferScale = std::max<int32_t>( 1, pSurface->current.scale );
 				image.pixels.resize( size_t( image.nWidth ) * image.nHeight );
 				for ( int32_t y = 0; y < image.nHeight; y++ )
 				{
@@ -2729,8 +2730,8 @@ static void wlserver_read_client_cursor()
 		}
 	}
 
-	image.nHotspotX = s_ClientCursor.nHotspotX;
-	image.nHotspotY = s_ClientCursor.nHotspotY;
+	image.nHotspotX = int32_t( std::clamp<int64_t>( int64_t( s_ClientCursor.nHotspotX ) * image.nBufferScale, INT32_MIN, INT32_MAX ) );
+	image.nHotspotY = int32_t( std::clamp<int64_t>( int64_t( s_ClientCursor.nHotspotY ) * image.nBufferScale, INT32_MIN, INT32_MAX ) );
 	{
 		std::scoped_lock lock( s_ClientCursorImageMutex );
 		s_ClientCursor.image = std::move( image );
