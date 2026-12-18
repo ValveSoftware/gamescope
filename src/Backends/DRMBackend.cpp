@@ -513,6 +513,14 @@ namespace gamescope
 		std::vector<CDRMColorPipeline> m_ColorPipelines;
 	};
 
+	enum class ALLMMode : uint32_t
+	{
+		Disabled,
+		Dynamic,
+		Always_On,
+		Count,
+	};
+
 	class CDRMConnector final : public CBaseBackendConnector, public CDRMAtomicTypedObject<DRM_MODE_OBJECT_CONNECTOR>
 	{
 	public:
@@ -531,6 +539,8 @@ namespace gamescope
 			std::optional<CDRMAtomicProperty> panel_orientation; // "panel orientation" with space!
 			std::optional<CDRMAtomicProperty> HDR_OUTPUT_METADATA;
 			std::optional<CDRMAtomicProperty> vrr_capable;
+			std::optional<CDRMAtomicProperty> allm_capable;
+			std::optional<CDRMAtomicProperty> allm_mode;
 			std::optional<CDRMAtomicProperty> EDID;
 			std::optional<CDRMAtomicProperty> Broadcast_RGB;
 			std::optional<CDRMAtomicProperty> DUMMY_END;
@@ -563,6 +573,11 @@ namespace gamescope
 		bool SupportsHDRG22() const
 		{
 			return GetHDRInfo().IsHDRG22();
+		}
+
+		std::optional<uint64_t> GetALLMModeValue( ALLMMode enum ) const
+		{
+			return m_Mutable.allmModeValues[ static_cast<size_t>( enum ) ];
 		}
 
 		//////////////////////////////////////
@@ -613,11 +628,28 @@ namespace gamescope
 			return !!g_DRM.pCRTC->GetProperties().VRR_ENABLED->GetCurrentValue();
 		}
 
+		virtual bool IsALLMActive() const override
+		{
+			if (!m_Props.allm_mode || !GetALLMModeValue( ALLMMode::Disabled ))
+				return false;
+
+			return m_Props.allm_mode->GetCurrentValue() != GetALLMModeValue( ALLMMode::Disabled ).value();
+		}
+
 		virtual std::span<const BackendMode> GetModes() const override { return m_Mutable.BackendModes; }
 
 		bool SupportsVRR() const override
 		{
 			return this->GetProperties().vrr_capable && !!this->GetProperties().vrr_capable->GetCurrentValue();
+		}
+
+		bool SupportsALLM() const override
+		{
+			return 	this->GetProperties().allm_capable 						&&
+					!!this->GetProperties().allm_capable->GetCurrentValue() &&
+					this->GetProperties().allm_mode 						&&
+					GetALLMModeValue( ALLMMode::Disabled ).has_value() 		&&
+					GetALLMModeValue( ALLMMode::Always_On ).has_value();
 		}
 
         void GetNativeColorimetry(
@@ -672,6 +704,7 @@ namespace gamescope
 			std::vector<uint32_t> ValidDynamicRefreshRates{};
 			std::vector<uint8_t> EdidData; // Raw, unmodified.
 			std::vector<BackendMode> BackendModes;
+			std::array<std::optional<uint64_t>, static_cast<size_t>( ALLMMode::Count )> allmModeValues;
 			
 			displaycolorimetry_t DisplayColorimetry = displaycolorimetry_709;
 			BackendConnectorHDRInfo HDR;
@@ -1433,12 +1466,20 @@ namespace gamescope
 		{
 			return false;
 		}
+		virtual bool IsALLMActive() const override
+		{
+			return false;
+		}
 		virtual std::span<const BackendMode> GetModes() const override
 		{
 			return m_Modes;
 		}
 
 		virtual bool SupportsVRR() const override
+		{
+			return false;
+		}
+		virtual bool SupportsALLM() const override
 		{
 			return false;
 		}
@@ -1968,6 +2009,9 @@ void finish_drm(struct drm_t *drm)
 
 		if ( pConnector->GetProperties().content_type )
 			pConnector->GetProperties().content_type->SetPendingValue( req, 0, true );
+
+		if ( pConnector->GetProperties().allm_mode && pConnector->GetALLMModeValue( gamescope::ALLMMode::Disabled ) )
+			pConnector->GetProperties().allm_mode->SetPendingValue( req, *pConnector->GetALLMModeValue( gamescope::ALLMMode::Disabled ), true );
 	}
 
 	for ( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC : drm->crtcs )
@@ -3213,6 +3257,14 @@ namespace gamescope
 	/////////////////////////
 	// CDRMConnector
 	/////////////////////////
+	static constexpr std::string_view s_allmModeNames[] =
+	{
+		"Disabled",
+		"Dynamic",
+		"Always On",
+	};
+	static_assert( std::size( s_allmModeNames ) == size_t( ALLMMode::Count ) );
+
 	CDRMConnector::CDRMConnector( CDRMBackend *pBackend, drmModeConnector *pConnector )
 		: CDRMAtomicTypedObject<DRM_MODE_OBJECT_CONNECTOR>( pConnector->connector_id )
 		, m_pBackend{ pBackend }
@@ -3294,6 +3346,8 @@ namespace gamescope
 			m_Props.panel_orientation        = CDRMAtomicProperty::Instantiate( "panel orientation",      this, *rawProperties );
 			m_Props.HDR_OUTPUT_METADATA      = CDRMAtomicProperty::Instantiate( "HDR_OUTPUT_METADATA",    this, *rawProperties );
 			m_Props.vrr_capable              = CDRMAtomicProperty::Instantiate( "vrr_capable",            this, *rawProperties );
+			m_Props.allm_capable             = CDRMAtomicProperty::Instantiate( "allm_capable",           this, *rawProperties );
+			m_Props.allm_mode             	 = CDRMAtomicProperty::Instantiate( "allm_mode",              this, *rawProperties );
 			m_Props.EDID                     = CDRMAtomicProperty::Instantiate( "EDID",                   this, *rawProperties );
 			m_Props.Broadcast_RGB            = CDRMAtomicProperty::Instantiate( "Broadcast RGB",          this, *rawProperties );
 		}
@@ -3303,6 +3357,16 @@ namespace gamescope
 		if ( m_Mutable.EdidData != oldEdid )
 		{
 			m_Mutable.bEdidChanged = true;
+		}
+
+		if ( m_Props.allm_mode )
+		{
+			std::vector<std::pair<std::string, uint64_t>> allmEnums;
+			if ( GetPropertyEnums( m_Props.allm_mode->GetPropertyId(), &allmEnums ) )
+			{
+				for ( uint32_t i = 0; i < uint32_t( ALLMMode::Count ); i++ )
+					m_Mutable.allmModeValues[ i ] = FindPropertyEnum( allmEnums, s_allmModeNames[ i ] );
+			}
 		}
 	}
 
@@ -4322,6 +4386,11 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
 			drm->needs_modeset = true;
 	}
 
+	const bool bIsALLMCapable = drm->pConnector && drm->pConnector->SupportsALLM();
+	const bool bALLMEnabled = bIsALLMCapable && frameInfo->allowALLM;
+	if ( bIsALLMCapable && bALLMEnabled != drm->pConnector->IsALLMActive() )
+		drm->needs_modeset = true;
+	
 	drm_colorspace uColorimetry = DRM_MODE_COLORIMETRY_DEFAULT;
 
 	const bool bWantsHDR10 = g_bOutputHDREnabled && frameInfo->outputEncodingEOTF == EOTF_PQ;
@@ -4441,6 +4510,9 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
 
 			if ( pConnector->GetProperties().Broadcast_RGB )
 				pConnector->GetProperties().Broadcast_RGB->SetPendingValue( drm->req, 0, bForceInRequest );
+			
+			if ( pConnector->GetProperties().allm_mode && pConnector->GetALLMModeValue( gamescope::ALLMMode::Disabled ) )
+				pConnector->GetProperties().allm_mode->SetPendingValue( drm->req, *pConnector->GetALLMModeValue( gamescope::ALLMMode::Disabled ), bForceInRequest );
 		}
 
 		for ( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC : drm->crtcs )
@@ -4483,6 +4555,14 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
 
 			if ( drm->pConnector->GetProperties().Colorspace )
 				drm->pConnector->GetProperties().Colorspace->SetPendingValue( drm->req, uColorimetry, bForceInRequest );
+			
+			if ( bIsALLMCapable )
+			{
+				uint64_t ulALLMValue = bALLMEnabled
+					? *drm->pConnector->GetALLMModeValue( gamescope::ALLMMode::Always_On )
+					: *drm->pConnector->GetALLMModeValue( gamescope::ALLMMode::Disabled );
+				drm->pConnector->GetProperties().allm_mode->SetPendingValue( drm->req, ulALLMValue, bForceInRequest );
+			}
 		}
 
 		if ( drm->pCRTC && !bSleep )
@@ -4710,6 +4790,11 @@ bool drm_get_vrr_in_use(struct drm_t *drm)
 		return false;
 
 	return !!drm->pCRTC->GetProperties().VRR_ENABLED->GetCurrentValue();
+}
+
+bool drm_get_allm_in_use(struct drm_t *drm)
+{
+	return drm->pConnector && drm->pConnector->IsALLMActive();
 }
 
 gamescope::GamescopeScreenType drm_get_screen_type(struct drm_t *drm)
@@ -4988,6 +5073,14 @@ bool drm_get_vrr_capable(struct drm_t *drm)
 {
 	if ( drm->pConnector )
 		return drm->pConnector->SupportsVRR();
+
+	return false;
+}
+
+bool drm_get_allm_capable(struct drm_t *drm)
+{
+	if ( drm->pConnector )
+		return drm->pConnector->SupportsALLM();
 
 	return false;
 }
@@ -5334,6 +5427,7 @@ namespace gamescope
 
 			FrameInfo_t presentCompFrameInfo = {};
 			presentCompFrameInfo.allowVRR = pFrameInfo->allowVRR;
+			presentCompFrameInfo.allowALLM = pFrameInfo->allowALLM;
 			presentCompFrameInfo.outputEncodingEOTF = pFrameInfo->outputEncodingEOTF;
 
 			if ( bNeedsFullComposite )

@@ -42,12 +42,20 @@ namespace gamescope
 		{
 			return false;
 		}
+		virtual bool IsALLMActive() const override
+		{
+			return false;
+		}
         virtual std::span<const BackendMode> GetModes() const override
         {
             return std::span<const BackendMode>{};
         }
 
         virtual bool SupportsVRR() const override
+        {
+            return false;
+        }
+		virtual bool SupportsALLM() const override
         {
             return false;
         }

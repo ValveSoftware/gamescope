@@ -344,9 +344,11 @@ namespace gamescope
         virtual bool IsHDRActive() const override;
         virtual const BackendConnectorHDRInfo &GetHDRInfo() const override;
 		virtual bool IsVRRActive() const override;
+        virtual bool IsALLMActive() const override;
         virtual std::span<const BackendMode> GetModes() const override;
 
         virtual bool SupportsVRR() const override;
+        virtual bool SupportsALLM() const override;
 
         virtual std::span<const uint8_t> GetRawEDID() const override;
         virtual std::span<const uint32_t> GetValidDynamicRefreshRates() const override;
@@ -1698,12 +1700,20 @@ namespace gamescope
     {
         return false;
     }
+    bool COpenVRConnector::IsALLMActive() const
+    {
+        return false;
+    }
     std::span<const BackendMode> COpenVRConnector::GetModes() const
     {
         return std::span<const BackendMode>{};
     }
 
     bool COpenVRConnector::SupportsVRR() const
+    {
+        return false;
+    }
+    bool COpenVRConnector::SupportsALLM() const
     {
         return false;
     }

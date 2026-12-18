@@ -185,9 +185,11 @@ namespace gamescope
         virtual bool IsHDRActive() const = 0;
         virtual const BackendConnectorHDRInfo &GetHDRInfo() const = 0;
         virtual bool IsVRRActive() const = 0;
+        virtual bool IsALLMActive() const = 0;
         virtual std::span<const BackendMode> GetModes() const = 0;
 
         virtual bool SupportsVRR() const = 0;
+        virtual bool SupportsALLM() const = 0;
 
         virtual std::span<const uint8_t> GetRawEDID() const = 0;
         virtual std::span<const uint32_t> GetValidDynamicRefreshRates() const = 0;

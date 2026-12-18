@@ -400,7 +400,7 @@ namespace gamescope
         int32_t nScale = 1;
     };
 
-
+    
     class CWaylandConnector final : public CBaseBackendConnector, public INestedHints
     {
     public:
@@ -430,9 +430,11 @@ namespace gamescope
         virtual bool IsHDRActive() const override;
         virtual const BackendConnectorHDRInfo &GetHDRInfo() const override;
         virtual bool IsVRRActive() const override;
+        virtual bool IsALLMActive() const override;
         virtual std::span<const BackendMode> GetModes() const override;
 
         virtual bool SupportsVRR() const override;
+        virtual bool SupportsALLM() const override;
 
         virtual std::span<const uint8_t> GetRawEDID() const override;
         virtual std::span<const uint32_t> GetValidDynamicRefreshRates() const override;
@@ -1225,6 +1227,10 @@ namespace gamescope
     {
         return cv_adaptive_sync && m_bHostCompositorIsCurrentlyVRR;
     }
+    bool CWaylandConnector::IsALLMActive() const
+    {
+        return false;
+    }
     std::span<const BackendMode> CWaylandConnector::GetModes() const
     {
         return std::span<const BackendMode>{};
@@ -1233,6 +1239,10 @@ namespace gamescope
     bool CWaylandConnector::SupportsVRR() const
     {
         return CurrentDisplaySupportsVRR();
+    }
+    bool CWaylandConnector::SupportsALLM() const
+    {
+        return false;
     }
 
     std::span<const uint8_t> CWaylandConnector::GetRawEDID() const
