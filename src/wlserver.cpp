@@ -3283,12 +3283,17 @@ void wlserver_keyboardfocus( struct wlr_surface *surface, bool bConstrain )
 			}
 		}
 	}
-
-	assert( wlserver.wlr.virtual_keyboard_device != nullptr );
-	wlr_seat_set_keyboard( wlserver.wlr.seat, wlserver.wlr.virtual_keyboard_device );
-
+	
+	// Check if an active seat keyboard already exists.
 	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard( wlserver.wlr.seat );
 	if ( keyboard == nullptr )
+	{
+		assert( wlserver.wlr.virtual_keyboard_device != nullptr );
+		wlr_seat_set_keyboard( wlserver.wlr.seat, wlserver.wlr.virtual_keyboard_device );
+		keyboard = wlr_seat_get_keyboard( wlserver.wlr.seat );
+	}
+
+	if ( keyboard == nullptr)
 		wlr_seat_keyboard_notify_enter( wlserver.wlr.seat, surface, nullptr, 0, nullptr);
 	else
 		wlr_seat_keyboard_notify_enter( wlserver.wlr.seat, surface, keyboard->keycodes, keyboard->num_keycodes, &keyboard->modifiers);
