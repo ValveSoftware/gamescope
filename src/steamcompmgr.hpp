@@ -94,8 +94,6 @@ public:
 
 	xwayland_ctx_t *getCtx() const { return m_ctx; }
 
-	void GetDesiredSize( int& nWidth, int &nHeight );
-
 	void checkSuspension();
 
 	bool IsConstrained() const { return m_bConstrained; }
@@ -108,6 +106,7 @@ private:
 	int m_x = 0, m_y = 0;
 	bool m_bConstrained = false;
 	int m_hotspotX = 0, m_hotspotY = 0;
+	float m_flPaintScale = 1.0f;
 
 	gamescope::OwningRc<CVulkanTexture> m_texture;
 	bool m_dirty;

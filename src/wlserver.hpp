@@ -309,6 +309,7 @@ struct ClientCursorImage_t
 	int32_t nHeight = 0;
 	int32_t nHotspotX = 0;
 	int32_t nHotspotY = 0;
+	int32_t nBufferScale = 1;
 };
 // Neither takes wlserver_lock because callers may hold it. Serial 0 means use XFixes.
 uint64_t wlserver_client_cursor_serial();
