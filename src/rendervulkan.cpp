@@ -225,6 +225,7 @@ struct {
 	{ DRM_FORMAT_XBGR8888, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, 4, false, false },
 	{ DRM_FORMAT_RGB565, VK_FORMAT_R5G6B5_UNORM_PACK16, VK_FORMAT_R5G6B5_UNORM_PACK16, 1, false, false },
 	{ DRM_FORMAT_NV12, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, 0, false, false },
+	{ DRM_FORMAT_P010, VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, 0, false, false },
 	{ DRM_FORMAT_ABGR16161616F, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 8, true, false },
 	{ DRM_FORMAT_XBGR16161616F, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 8, false, false },
 	{ DRM_FORMAT_ABGR16161616, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_UNORM, 8, true, false },
@@ -758,46 +759,56 @@ static VkSamplerYcbcrRange colorspaceToYCBCRRange( EStreamColorspace colorspace 
 
 bool CVulkanDevice::createLayouts()
 {
-	VkFormatProperties nv12Properties;
-	vk.GetPhysicalDeviceFormatProperties(physDev(), VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, &nv12Properties);
-	bool cosited = nv12Properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
-
-	VkSamplerYcbcrConversionCreateInfo ycbcrSamplerConversionCreateInfo = 
+	auto createYcbcrSampler = [ this ]( VkFormat format, VkSamplerYcbcrModelConversion model, VkSamplerYcbcrRange range, VkSamplerYcbcrConversion *pConversion, VkSampler *pSampler )
 	{
-		.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
-		.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
-		.ycbcrModel = colorspaceToYCBCRModel( g_ForcedNV12ColorSpace ),
-		.ycbcrRange = colorspaceToYCBCRRange( g_ForcedNV12ColorSpace ),
-		.xChromaOffset = cosited ? VK_CHROMA_LOCATION_COSITED_EVEN : VK_CHROMA_LOCATION_MIDPOINT,
-		.yChromaOffset = cosited ? VK_CHROMA_LOCATION_COSITED_EVEN : VK_CHROMA_LOCATION_MIDPOINT,
-		.chromaFilter = VK_FILTER_LINEAR,
-		.forceExplicitReconstruction = VK_FALSE,
+		VkFormatProperties properties;
+		vk.GetPhysicalDeviceFormatProperties( physDev(), format, &properties );
+		bool cosited = properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
+
+		VkSamplerYcbcrConversionCreateInfo ycbcrSamplerConversionCreateInfo =
+		{
+			.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
+			.format = format,
+			.ycbcrModel = model,
+			.ycbcrRange = range,
+			.xChromaOffset = cosited ? VK_CHROMA_LOCATION_COSITED_EVEN : VK_CHROMA_LOCATION_MIDPOINT,
+			.yChromaOffset = cosited ? VK_CHROMA_LOCATION_COSITED_EVEN : VK_CHROMA_LOCATION_MIDPOINT,
+			.chromaFilter = VK_FILTER_LINEAR,
+			.forceExplicitReconstruction = VK_FALSE,
+		};
+
+		vk.CreateSamplerYcbcrConversion( device(), &ycbcrSamplerConversionCreateInfo, nullptr, pConversion );
+
+		VkSamplerYcbcrConversionInfo ycbcrSamplerConversionInfo = {
+			.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
+			.conversion = *pConversion,
+		};
+
+		VkSamplerCreateInfo ycbcrSamplerInfo = {
+			.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+			.pNext = &ycbcrSamplerConversionInfo,
+			.magFilter = VK_FILTER_LINEAR,
+			.minFilter = VK_FILTER_LINEAR,
+			.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+			.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+			.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+			.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+		};
+
+		vk.CreateSampler( device(), &ycbcrSamplerInfo, nullptr, pSampler );
 	};
 
-	vk.CreateSamplerYcbcrConversion( device(), &ycbcrSamplerConversionCreateInfo, nullptr, &m_ycbcrConversion );
+	createYcbcrSampler( VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+		colorspaceToYCBCRModel( g_ForcedNV12ColorSpace ),
+		colorspaceToYCBCRRange( g_ForcedNV12ColorSpace ),
+		&m_ycbcrConversion, &m_ycbcrSampler );
 
-	VkSamplerYcbcrConversionInfo ycbcrSamplerConversionInfo = {
-		.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
-		.conversion = m_ycbcrConversion,
-	};
-
-	VkSamplerCreateInfo ycbcrSamplerInfo = {
-		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-		.pNext = &ycbcrSamplerConversionInfo,
-		.magFilter = VK_FILTER_LINEAR,
-		.minFilter = VK_FILTER_LINEAR,
-		.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-		.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-		.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-		.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
-	};
-	
-	vk.CreateSampler( device(), &ycbcrSamplerInfo, nullptr, &m_ycbcrSampler );
-
-	// Create an array of our ycbcrSampler to fill up
-	std::array<VkSampler, VKR_SAMPLER_SLOTS> ycbcrSamplers;
-	for (auto& sampler : ycbcrSamplers)
-		sampler = m_ycbcrSampler;
+	// shortcut: P010 here is HDR10 video, BT.2020 limited range. 10-bit BT.709
+	// content sampled through this conversion would get the wrong matrix.
+	createYcbcrSampler( VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+		VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020,
+		VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
+		&m_ycbcrConversion10, &m_ycbcrSampler10 );
 
 	std::array<VkDescriptorSetLayoutBinding, 7 > layoutBindings = {
 		VkDescriptorSetLayoutBinding {
@@ -829,7 +840,6 @@ bool CVulkanDevice::createLayouts()
 			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			.descriptorCount = VKR_SAMPLER_SLOTS,
 			.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-			.pImmutableSamplers = ycbcrSamplers.data(),
 		},
 		VkDescriptorSetLayoutBinding {
 			.binding = 5,
@@ -1808,13 +1818,19 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
 		imageDescriptors[i].sampler = m_device->sampler(m_samplerState[i]);
 		imageDescriptors[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		ycbcrImageDescriptors[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		// Binding 4 has no immutable samplers any more, so it needs one even
+		// for slots that never sample a YCbCr texture.
+		ycbcrImageDescriptors[i].sampler = m_device->ycbcrSampler(false);
 		if (m_boundTextures[i] == nullptr)
 			continue;
 
 		VkImageView view = m_useSrgb[i] ? m_boundTextures[i]->srgbView() : m_boundTextures[i]->linearView();
 
-		if (m_boundTextures[i]->format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM)
+		if (m_boundTextures[i]->isYcbcr())
+		{
 			ycbcrImageDescriptors[i].imageView = view;
+			ycbcrImageDescriptors[i].sampler = m_device->ycbcrSampler(m_boundTextures[i]->isP010());
+		}
 		else
 			imageDescriptors[i].imageView = view;
 	}
@@ -2675,7 +2691,7 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 		}
 
 
-		if ( isYcbcr() )
+		if ( format() == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM )
 		{
 			createInfo.pNext = NULL;
 			createInfo.format = VK_FORMAT_R8_UNORM;
