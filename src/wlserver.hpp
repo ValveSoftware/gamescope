@@ -314,6 +314,7 @@ struct ClientCursorImage_t
 uint64_t wlserver_client_cursor_serial();
 ClientCursorImage_t wlserver_client_cursor_image();
 void wlserver_mousemotion( double x, double y, uint32_t time );
+void wlserver_mousemotion( double x, double y, uint32_t time, double unaccel_dx, double unaccel_dy );
 void wlserver_mousehide();
 void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic );
 void wlserver_mousebutton( int button, bool press, uint32_t time );
