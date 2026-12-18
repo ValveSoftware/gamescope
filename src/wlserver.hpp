@@ -316,6 +316,7 @@ ClientCursorImage_t wlserver_client_cursor_image();
 void wlserver_mousemotion( double x, double y, uint32_t time );
 void wlserver_mousehide();
 void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic );
+void wlserver_mousemotion_absolute( double x, double y, uint32_t time );
 void wlserver_mousebutton( int button, bool press, uint32_t time );
 void wlserver_mousewheel( double x, double y, uint32_t time );
 bool wlserver_input_held();
