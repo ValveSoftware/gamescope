@@ -1783,7 +1783,7 @@ find_win(xwayland_ctx_t *ctx, Window id, bool find_children = true)
 {
 	steamcompmgr_win_t	*w;
 
-	if (id == None)
+	if (id == None || id == PointerRoot)
 	{
 		return NULL;
 	}
@@ -5304,21 +5304,33 @@ void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > 
 	if ( keyboardFocusWindow && ctx->currentKeyboardFocusWindow && find_win( ctx, ctx->currentKeyboardFocusWindow ) == keyboardFocusWin )
 		keyboardFocusWindow = ctx->currentKeyboardFocusWindow;
 
-	if ( ctx->focus.inputFocusWindow != inputFocus ||
-		ctx->focus.inputFocusMode != inputFocus->inputFocusMode ||
-		ctx->currentKeyboardFocusWindow != keyboardFocusWindow )
+	bool bInputFocusChanged = ctx->focus.inputFocusWindow != inputFocus ||
+		ctx->focus.inputFocusMode != inputFocus->inputFocusMode;
+	bool bKeyboardFocusChanged = ctx->currentKeyboardFocusWindow != keyboardFocusWindow;
+
+	if ( bInputFocusChanged || bKeyboardFocusChanged )
 	{
 		if ( debugFocus == true )
 		{
 			xwm_log.debugf( "determine_and_apply_focus inputFocus %lu", inputFocus->xwayland().id );
 		}
 
-		if ( !ctx->focus.overrideWindow || ctx->focus.overrideWindow != keyboardFocusWin )
+		// Only apply X11 keyboard focus when the target window changes, not on inputFocusMode flips.
+		if ( bKeyboardFocusChanged && ( !ctx->focus.overrideWindow || ctx->focus.overrideWindow != keyboardFocusWin ) )
 		{
-			// Retargeting the toplevel would unfocus CEF's browser subwindow.
-			// A subwindow reverts to its parent so it can't strand focus on None.
-			int nRevertMode = keyboardFocusWindow == keyboardFocusWin->xwayland().id ? RevertToNone : RevertToParent;
-			XSetInputFocus(ctx->dpy, keyboardFocusWindow, nRevertMode, CurrentTime);
+			Window realFocus = None;
+			int nRealRevert = 0;
+			XGetInputFocus( ctx->dpy, &realFocus, &nRealRevert );
+
+			// Preserve live focus if it is already inside the target toplevel.
+			if ( find_win( ctx, realFocus ) == keyboardFocusWin )
+			{
+				keyboardFocusWindow = realFocus;
+			}
+			else
+			{
+				XSetInputFocus(ctx->dpy, keyboardFocusWindow, RevertToNone, CurrentTime);
+			}
 
 			// wine >= 10.0 treats _NET_ACTIVE_WINDOW as foreground, so it must track real keyboard focus.
 			Window activeWindow = keyboardFocusWin->xwayland().id;
@@ -5327,13 +5339,11 @@ void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > 
 			ctx->activeWindow = activeWindow;
 			clear_pending_reactivate( ctx );
 
-			if ( keyboardFocusWindow == keyboardFocusWin->xwayland().id &&
-				 ctx->currentKeyboardFocusWindow != keyboardFocusWindow )
+			if ( keyboardFocusWindow == keyboardFocusWin->xwayland().id )
 				send_wm_take_focus( ctx, keyboardFocusWin );
 		}
 
-		if ( ctx->focus.inputFocusWindow != inputFocus ||
-			 ctx->focus.inputFocusMode != inputFocus->inputFocusMode )
+		if ( bInputFocusChanged )
 		{
 			// If the window doesn't want focus when hidden, move it away
 			// as we are going to hide it straight after.
@@ -9818,11 +9828,11 @@ void xwayland_ctx_t::Dispatch()
 			}
 			case FocusOut:
 			{
-				steamcompmgr_win_t * w = find_win( ctx, ev.xfocus.window );
+				steamcompmgr_win_t *w = find_win( ctx, ev.xfocus.window );
+				steamcompmgr_win_t *desired = w ? find_win( ctx, ctx->currentKeyboardFocusWindow ) : nullptr;
 
-				// If focus escaped the current desired keyboard focus window, check where it went.
-				// The desired window may be a preserved subwindow, so also match it directly.
-				if ( w && ( ev.xfocus.window == ctx->currentKeyboardFocusWindow || w->xwayland().id == ctx->currentKeyboardFocusWindow ) )
+				// Track FocusOut from any subwindow of the desired toplevel so deeper CEF focus moves stay current.
+				if ( w && w == desired )
 				{
 					Window newKeyboardFocus = None;
 					int nRevertMode = 0;
@@ -9833,10 +9843,11 @@ void xwayland_ctx_t::Dispatch()
 
 					if ( kbw )
 					{
-						if ( kbw == find_win( ctx, ctx->currentKeyboardFocusWindow ) )
+						if ( kbw == desired )
 						{
 							// focus stayed within the same toplevel, keep track of it
 							ctx->currentKeyboardFocusWindow = newKeyboardFocus;
+							bSetFocus = false;
 						}
 						else
 						{
@@ -9935,7 +9946,7 @@ void xwayland_ctx_t::Dispatch()
 		XFlush(ctx->dpy);
 	}
 
-	if ( bSetFocus )
+	if ( bSetFocus && ctx->currentKeyboardFocusWindow != None )
 	{
 		// A subwindow reverts to its parent so it can't strand focus on None.
 		bool bToplevel = find_win( ctx, ctx->currentKeyboardFocusWindow, false ) != nullptr;
