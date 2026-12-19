@@ -483,6 +483,7 @@ bool vulkan_ensure_8bpc_output_images();
 gamescope::Rc<CVulkanTexture> vulkan_acquire_screenshot_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace = k_EStreamColorspace_Unknown);
 gamescope::Rc<CVulkanTexture> vulkan_acquire_capture_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace = k_EStreamColorspace_Unknown);
 uint32_t vulkan_get_rgb10_capture_format( void );
+bool vulkan_supports_nv12_storage( void );
 
 void vulkan_present_to_window( void );
 void vulkan_present_wait_shutdown( void );
