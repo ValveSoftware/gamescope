@@ -1,9 +1,13 @@
 name: Feature request
 description: Share ideas for new features
 body:
+- type: markdown
+  attributes:
+    value: |
+      Please write this request yourself. Lengthy AI-generated feature proposals cost developers time to sift through.
 - type: textarea
   attributes:
     label: Feature request
     description: Share your idea for a new feature within gamescope
   validations:
-    required: false
+    required: true

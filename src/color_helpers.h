@@ -386,6 +386,8 @@ void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
 	const colormapping_t & mapping, const nightmode_t & nightmode, const tonemapping_t & tonemapping,                   \
 	const lut3d_t * pLook, float flGain )
 
+bool BIsPlausibleColorimetry( const displaycolorimetry_t & colorimetry );
+
 // Build colorimetry and a gamut mapping for the given SDR configuration
 // Note: the output colorimetry will use the native display's white point
 // Only the color gamut will change
@@ -394,6 +396,12 @@ void buildSDRColorimetry( displaycolorimetry_t * pColorimetry, colormapping_t *p
 
 // Build colorimetry and a gamut mapping for the given PQ configuration
 void buildPQColorimetry( displaycolorimetry_t * pColorimetry, colormapping_t *pMapping, const displaycolorimetry_t & nativeDisplayOutput );
+
+// The night mode factor of the bake as a gain on G2.2 encoded values, unity for any other EOTF pair.
+glm::vec3 calcScanoutGain( EOTF sourceEOTF, EOTF destEOTF, const nightmode_t & nightmode );
+
+// Whether the bake's shaper is the identity, so its 3D LUT alone applies to encoded values.
+bool BIsShaperIdentity( EOTF sourceEOTF, EOTF destEOTF, float flGain );
 
 // Colormetry helper functions for DRM, kindly taken from Weston:
 // https://gitlab.freedesktop.org/wayland/weston/-/blob/main/libweston/backend-drm/kms-color.c

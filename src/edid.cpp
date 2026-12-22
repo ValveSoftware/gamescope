@@ -4,6 +4,7 @@
 #include "log.hpp"
 #include "hdmi.h"
 
+#include <algorithm>
 #include <cassert>
 #include <climits>
 #include <cstring>
@@ -69,24 +70,105 @@ namespace gamescope
         block[127] = checksum;
     }
 
-    static bool validate_block_checksum(const uint8_t* data)
-    {
-        uint8_t sum = 0;
-        size_t i;
-
-        for (i = 0; i < EDID_BLOCK_SIZE; i++) {
-            sum += data[i];
-        }
-
-        return sum == 0;
-    }
-
     static uint8_t encode_max_luminance(float nits)
     {
         if (nits == 0.0f)
             return 0;
 
         return ceilf((logf(nits / 50.0f) / logf(2.0f)) * 32.0f);
+    }
+
+    static constexpr int CTA_HEADER_SIZE = 4;
+    static constexpr uint8_t CTA_DATA_BLOCK_TAG_EXTENDED = 7;
+    static constexpr uint8_t CTA_EXTENDED_TAG_HDR_STATIC_METADATA = 6;
+
+    static bool cta_find_hdr_block( const uint8_t *ext, int *pHdrBlock )
+    {
+        const int nDtdStart = ext[2];
+        if ( nDtdStart < CTA_HEADER_SIZE || nDtdStart >= int( EDID_BLOCK_SIZE ) )
+            return false;
+
+        *pHdrBlock = -1;
+        int nOffset = CTA_HEADER_SIZE;
+        while ( nOffset < nDtdStart )
+        {
+            const int nSize = get_bit_range( ext[nOffset], 4, 0 );
+            if ( nOffset + 1 + nSize > nDtdStart )
+                return false;
+
+            if ( *pHdrBlock < 0 && nSize >= 1 &&
+                 get_bit_range( ext[nOffset], 7, 5 ) == CTA_DATA_BLOCK_TAG_EXTENDED &&
+                 ext[nOffset + 1] == CTA_EXTENDED_TAG_HDR_STATIC_METADATA )
+                *pHdrBlock = nOffset;
+
+            nOffset += 1 + nSize;
+        }
+        return true;
+    }
+
+    static bool cta_make_room( uint8_t *ext, int nPos, int nDelta )
+    {
+        const int nDtdStart = ext[2];
+        int nEnd = nDtdStart;
+        while ( nEnd + int( EDID_BYTE_DESCRIPTOR_SIZE ) <= int( EDID_BLOCK_SIZE ) - 1 && ( ext[nEnd] || ext[nEnd + 1] ) )
+            nEnd += EDID_BYTE_DESCRIPTOR_SIZE;
+
+        if ( nEnd + nDelta > int( EDID_BLOCK_SIZE ) - 1 )
+            return false;
+        for ( int i = nEnd; i < int( EDID_BLOCK_SIZE ) - 1; i++ )
+        {
+            if ( ext[i] )
+                return false;
+        }
+
+        memmove( &ext[nPos + nDelta], &ext[nPos], nEnd - nPos );
+        ext[2] = uint8_t( nDtdStart + nDelta );
+        return true;
+    }
+
+    static bool hdr_static_metadata_reads_back( std::span<const uint8_t> edid, std::span<const uint8_t> payload )
+    {
+        di_info *pInfo = di_info_parse_edid( edid.data(), edid.size() );
+        if ( !pInfo )
+            return false;
+
+        auto decode = []( uint8_t uRaw ) { return uRaw ? 50.0f * powf( 2.0f, uRaw / 32.0f ) : 0.0f; };
+        const di_hdr_static_metadata *pHdr = di_info_get_hdr_static_metadata( pInfo );
+        const bool bMatches = pHdr->pq &&
+            fabsf( pHdr->desired_content_max_luminance - decode( payload[2] ) ) < 0.5f &&
+            fabsf( pHdr->desired_content_max_frame_avg_luminance - decode( payload[3] ) ) < 0.5f;
+
+        di_info_destroy( pInfo );
+        return bMatches;
+    }
+
+    static bool cta_write_hdr_block( uint8_t *ext, int nHdrBlock, std::span<const uint8_t> payload )
+    {
+        const int nNeeded = int( payload.size() ) + 1;
+        if ( nHdrBlock < 0 )
+        {
+            nHdrBlock = ext[2];
+            if ( !cta_make_room( ext, nHdrBlock, 1 + nNeeded ) )
+                return false;
+            ext[nHdrBlock] = 0;
+            set_bit_range( &ext[nHdrBlock], 7, 5, CTA_DATA_BLOCK_TAG_EXTENDED );
+            set_bit_range( &ext[nHdrBlock], 4, 0, nNeeded );
+            ext[nHdrBlock + 1] = CTA_EXTENDED_TAG_HDR_STATIC_METADATA;
+        }
+        else
+        {
+            const int nSize = get_bit_range( ext[nHdrBlock], 4, 0 );
+            if ( nSize < nNeeded )
+            {
+                if ( !cta_make_room( ext, nHdrBlock + 1 + nSize, nNeeded - nSize ) )
+                    return false;
+                set_bit_range( &ext[nHdrBlock], 4, 0, nNeeded );
+            }
+        }
+
+        memcpy( &ext[nHdrBlock + 2], payload.data(), payload.size() );
+        patch_edid_checksum( ext );
+        return true;
     }
 
     std::optional<std::vector<uint8_t>> PatchEdid( std::span<const uint8_t> pEdid, const BackendConnectorHDRInfo &hdrInfo, bool bRotate )
@@ -148,110 +230,45 @@ namespace gamescope
             0, /* desired content min luminance -- 0 is technically "undefined" */
         };
 
-        int ext_count = int(edid.size() / EDID_BLOCK_SIZE) - 1;
-        assert(ext_count == edid[0x7E]);
-        bool has_cta_block = false;
-        bool has_hdr_metadata_block = false;
-
-        for (int i = 0; i < ext_count; i++)
+        // libdisplay-info does not honor HF-EEODB.
+        const size_t uExtCount = std::min<size_t>( edid.size() / EDID_BLOCK_SIZE - 1, edid[0x7E] );
+        std::vector<uint8_t> patched = edid;
+        uint8_t *pHdrExt = nullptr;
+        int nHdrBlock = -1;
+        for ( size_t i = 1; i <= uExtCount; i++ )
         {
-            uint8_t *ext_data = &edid[EDID_BLOCK_SIZE + i * EDID_BLOCK_SIZE];
-            uint8_t tag = ext_data[0];
-            if (tag == DI_EDID_EXT_CEA)
+            uint8_t *ext = &patched[EDID_BLOCK_SIZE * i];
+            int nBlock;
+            if ( ext[0] != DI_EDID_EXT_CEA || !cta_find_hdr_block( ext, &nBlock ) )
+                continue;
+
+            if ( nBlock >= 0 || !pHdrExt )
             {
-                has_cta_block = true;
-                uint8_t dtd_start = ext_data[2];
-                uint8_t flags = ext_data[3];
-                if (dtd_start == 0)
-                {
-                    edid_log.infof("Hmmmm.... dtd start is 0. Interesting... Not going further! :-(");
-                    continue;
-                }
-                if (flags != 0)
-                {
-                    edid_log.infof("Hmmmm.... non-zero CTA flags. Interesting... Not going further! :-(");
-                    continue;
-                }
-
-                const int CTA_HEADER_SIZE = 4;
-                int j = CTA_HEADER_SIZE;
-                while (j < dtd_start)
-                {
-                    uint8_t data_block_header = ext_data[j];
-                    uint8_t data_block_tag = get_bit_range(data_block_header, 7, 5);
-                    uint8_t data_block_size = get_bit_range(data_block_header, 4, 0);
-
-                    if (j + 1 + data_block_size > dtd_start)
-                    {
-                        edid_log.infof("Hmmmm.... CTA malformatted. Interesting... Not going further! :-(");
-                        break;
-                    }
-
-                    uint8_t *data_block = &ext_data[j + 1];
-                    if (data_block_tag == 7) // extended
-                    {
-                        uint8_t extended_tag = data_block[0];
-                        uint8_t *extended_block = &data_block[1];
-                        uint8_t extended_block_size = data_block_size - 1;
-
-                        if (extended_tag == 6) // hdr static
-                        {
-                            if (extended_block_size >= sizeof(new_hdr_static_metadata_block))
-                            {
-                                edid_log.infof("Patching existing HDR Metadata with our own!");
-                                memcpy(extended_block, new_hdr_static_metadata_block, sizeof(new_hdr_static_metadata_block));
-                                has_hdr_metadata_block = true;
-                            }
-                        }
-                    }
-
-                    j += 1 + data_block_size; // account for header size.
-                }
-
-                if (!has_hdr_metadata_block)
-                {
-                    const int hdr_metadata_block_size_plus_headers = sizeof(new_hdr_static_metadata_block) + 2; // +1 for header, +1 for extended header -> +2
-                    edid_log.infof("No HDR metadata block to patch... Trying to insert one.");
-
-                    // Assert that the end of the data blocks == dtd_start
-                    if (dtd_start != j)
-                    {
-                        edid_log.infof("dtd_start != end of blocks. Giving up patching. I'm too scared to attempt it.");
-                    }
-
-                    // Move back the dtd to make way for our block at the end.
-                    uint8_t *dtd = &ext_data[dtd_start];
-                    memmove(dtd + hdr_metadata_block_size_plus_headers, dtd, hdr_metadata_block_size_plus_headers);
-                    dtd_start += hdr_metadata_block_size_plus_headers;
-
-                    // Data block is where the dtd was.
-                    uint8_t *data_block = dtd;
-
-                    // header
-                    data_block[0] = 0;
-                    set_bit_range(&data_block[0], 7, 5, 7); // extended tag
-                    set_bit_range(&data_block[0], 4, 0, sizeof(new_hdr_static_metadata_block) + 1); // size (+1 for extended header, does not include normal header)
-
-                    // extended header
-                    data_block[1] = 6; // hdr metadata extended tag
-                    memcpy(&data_block[2], new_hdr_static_metadata_block, sizeof(new_hdr_static_metadata_block));
-                }
-
-                patch_edid_checksum(ext_data);
-                bool sum_valid = validate_block_checksum(ext_data);
-                edid_log.infof("CTA Checksum valid? %s", sum_valid ? "Y" : "N");
+                pHdrExt = ext;
+                nHdrBlock = nBlock;
             }
+            if ( nBlock >= 0 )
+                break;
         }
 
-        if (!has_cta_block)
+        if ( !pHdrExt )
         {
-            edid_log.infof("Couldn't patch for HDR metadata as we had no CTA block! Womp womp =c");
+            edid_log.infof( "No CTA extension to patch HDR static metadata into" );
+            return edid;
+        }
+        if ( !cta_write_hdr_block( pHdrExt, nHdrBlock, new_hdr_static_metadata_block ) )
+        {
+            edid_log.infof( "No room for HDR static metadata in the CTA extension, leaving it unpatched" );
+            return edid;
+        }
+        // Games read the first HDR static metadata block libdisplay-info finds, which can be in DisplayID 2.
+        if ( !hdr_static_metadata_reads_back( patched, new_hdr_static_metadata_block ) )
+        {
+            edid_log.infof( "libdisplay-info reads another HDR static metadata block, leaving it unpatched" );
+            return edid;
         }
 
-        bool sum_valid = validate_block_checksum(&edid[0]);
-        edid_log.infof("BASE Checksum valid? %s", sum_valid ? "Y" : "N");
-
-        return edid;
+        return patched;
     }
 
     const char *GetPatchedEdidPath()

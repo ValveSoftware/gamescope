@@ -263,7 +263,8 @@ namespace gamescope
             uint32_t uMaxFullFrameLuminance );
         static const frog_color_managed_surface_listener s_FrogColorManagedSurfaceListener;
 
-        void Wayland_WPColorManagementSurfaceFeedback_PreferredChanged( wp_color_management_surface_feedback_v1 *pColorManagementSurface, unsigned int data );
+        void Wayland_WPColorManagementSurfaceFeedback_PreferredChanged( wp_color_management_surface_feedback_v1 *pColorManagementSurface, uint32_t identity );
+        void Wayland_WPColorManagementSurfaceFeedback_PreferredChanged2( wp_color_management_surface_feedback_v1 *pColorManagementSurface, uint32_t identity_hi, uint32_t identity_lo );
         static const wp_color_management_surface_feedback_v1_listener s_WPColorManagementSurfaceListener;
         void UpdateWPPreferredColorManagement();
 
@@ -339,6 +340,7 @@ namespace gamescope
     const wp_color_management_surface_feedback_v1_listener CWaylandPlane::s_WPColorManagementSurfaceListener =
     {
         .preferred_changed = WAYLAND_USERDATA_TO_THIS( CWaylandPlane, Wayland_WPColorManagementSurfaceFeedback_PreferredChanged ),
+        .preferred_changed2 = WAYLAND_USERDATA_TO_THIS( CWaylandPlane, Wayland_WPColorManagementSurfaceFeedback_PreferredChanged2 ),
     };
     const wp_image_description_info_v1_listener CWaylandPlane::s_ImageDescriptionInfoListener =
     {
@@ -688,7 +690,7 @@ namespace gamescope
 
         virtual std::shared_ptr<BackendBlob> CreateBackendBlob( const std::type_info &type, std::span<const uint8_t> data ) override;
 
-        virtual OwningRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override;
+        virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override;
         virtual bool UsesModifiers() const override;
         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override;
 
@@ -718,6 +720,7 @@ namespace gamescope
         wl_surface *CursorInfoToSurface( const std::shared_ptr<INestedHints::CursorInfo> &info );
 
         bool SupportsColorManagement() const;
+        bool SupportsWindowsBT2100() const;
 
         void SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info );
         void SetRelativeMouseMode( wl_surface *pSurface, bool bRelative );
@@ -822,8 +825,8 @@ namespace gamescope
 		wl_region *m_pEmptyRegion = nullptr;
         wl_region *m_pFullRegion = nullptr;
         Rc<CWaylandFb> m_BlackFb;
-        OwningRc<CWaylandFb> m_pOwnedBlackFb;
-        OwningRc<CVulkanTexture> m_pBlackTexture;
+        PrivateRc<CWaylandFb> m_pOwnedBlackFb;
+        PrivateRc<CVulkanTexture> m_pBlackTexture;
         wp_presentation *m_pPresentation = nullptr;
         frog_color_management_factory_v1 *m_pFrogColorMgmtFactory = nullptr;
         wp_color_manager_v1 *m_pWPColorManager = nullptr;
@@ -852,6 +855,7 @@ namespace gamescope
             std::vector<wp_color_manager_v1_feature> eFeatures;
 
             bool bSupportsGamescopeColorManagement = false; // Has everything we want and need?
+            bool bSupportsWindowsBT2100 = false;
         } m_WPColorManagerFeatures;
 
         std::unordered_map<wl_output *, WaylandOutputInfo> m_pOutputs;
@@ -977,7 +981,7 @@ namespace gamescope
         if ( !m_bCompositorAcquired )
         {
             m_bCompositorAcquired = true;
-            IncRef();
+            AddRef();
         }
     }
 
@@ -989,7 +993,7 @@ namespace gamescope
         if ( m_bCompositorAcquired )
         {
             m_bCompositorAcquired = false;
-            DecRef();
+            Release();
         }
         else
         {
@@ -1519,6 +1523,10 @@ namespace gamescope
                     {
                         m_pCurrentImageDescription = wp_color_manager_v1_create_windows_scrgb( m_pBackend->GetWPColorManager() );
                     }
+                    else if ( oState->eColorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ && m_pBackend->SupportsWindowsBT2100() )
+                    {
+                        m_pCurrentImageDescription = wp_color_manager_v1_create_windows_bt2100( m_pBackend->GetWPColorManager() );
+                    }
                     else if ( oState->eColorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ )
                     {
                         wp_image_description_creator_params_v1 *pParams = wp_color_manager_v1_create_parametric_creator( m_pBackend->GetWPColorManager() );
@@ -1896,6 +1904,11 @@ namespace gamescope
         UpdateWPPreferredColorManagement();
     }
 
+    void CWaylandPlane::Wayland_WPColorManagementSurfaceFeedback_PreferredChanged2( wp_color_management_surface_feedback_v1 *pColorManagementSurface, uint32_t identity_hi, uint32_t identity_lo )
+    {
+        UpdateWPPreferredColorManagement();
+    }
+
     void CWaylandPlane::UpdateWPPreferredColorManagement()
     {
         if ( m_pParent )
@@ -2106,7 +2119,13 @@ namespace gamescope
 
             if ( m_WPColorManagerFeatures.bSupportsGamescopeColorManagement )
             {
+                m_WPColorManagerFeatures.bSupportsWindowsBT2100 = Algorithm::Contains(m_WPColorManagerFeatures.eFeatures, WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_BT2100);
                 // HDR10.
+                if ( m_WPColorManagerFeatures.bSupportsWindowsBT2100 )
+                {
+                    m_pWPImageDescriptions[ GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ ] = wp_color_manager_v1_create_windows_bt2100( m_pWPColorManager );
+                }
+                else
                 {
                     wp_image_description_creator_params_v1 *pParams = wp_color_manager_v1_create_parametric_creator( m_pWPColorManager );
                     wp_image_description_creator_params_v1_set_primaries_named( pParams, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020 );
@@ -2270,7 +2289,7 @@ namespace gamescope
         return std::make_shared<BackendBlob>( data );
     }
 
-    OwningRc<IBackendFb> CWaylandBackend::ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf )
+    PrivateRc<IBackendFb> CWaylandBackend::ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf )
     {
         zwp_linux_buffer_params_v1 *pBufferParams = zwp_linux_dmabuf_v1_create_params( m_pLinuxDmabuf );
         if ( !pBufferParams )
@@ -2456,6 +2475,11 @@ namespace gamescope
         return m_pFrogColorMgmtFactory != nullptr || ( m_pWPColorManager != nullptr && m_WPColorManagerFeatures.bSupportsGamescopeColorManagement );
     }
 
+    bool CWaylandBackend::SupportsWindowsBT2100() const
+    {
+        return m_WPColorManagerFeatures.bSupportsWindowsBT2100;
+    }
+
     void CWaylandBackend::SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info )
     {
         m_pCursorInfo = info;
@@ -2592,7 +2616,7 @@ namespace gamescope
         }
         else if ( !strcmp( pInterface, wp_color_manager_v1_interface.name ) )
         {
-            m_pWPColorManager = (wp_color_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_color_manager_v1_interface, 1u );
+            m_pWPColorManager = (wp_color_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_color_manager_v1_interface, std::min(3u, uVersion) );
             wp_color_manager_v1_add_listener( m_pWPColorManager, &s_WPColorManagerListener, this );
         }
         else if ( !strcmp( pInterface, zwp_pointer_constraints_v1_interface.name ) )
@@ -3024,9 +3048,7 @@ namespace gamescope
             }
         }
 
-        wlserver_lock();
-        wlserver_key( uKey, bPressed, ++m_uFakeTimestamp );
-        wlserver_unlock();
+        wlserver_emit( [uKey, bPressed, uFakeTime = ++m_uFakeTimestamp] { wlserver_key( uKey, bPressed, uFakeTime ); } );
     }
 
     void CWaylandInputThread::RunHotkey( uint32_t uKey )
@@ -3081,14 +3103,21 @@ namespace gamescope
     {
         m_uKeyModifiers = 0;
 
-        wlserver_lock();
+        std::vector<uint32_t> uKeys;
         for ( uint32_t uKey : m_uScancodesHeld )
         {
             if ( !m_uScancodesConsumed.contains( uKey ) )
-                wlserver_key( uKey, false, ++m_uFakeTimestamp );
+                uKeys.push_back( uKey );
         }
-        wlserver_keyboard_release_modifiers();
-        wlserver_unlock();
+        uint32_t uFakeTime = m_uFakeTimestamp + 1;
+        m_uFakeTimestamp += uKeys.size();
+
+        wlserver_emit( [uKeys = std::move( uKeys ), uFakeTime]() mutable
+        {
+            for ( uint32_t uKey : uKeys )
+                wlserver_key( uKey, false, uFakeTime++ );
+            wlserver_keyboard_release_modifiers();
+        } );
 
         m_uScancodesHeld.clear();
         m_uScancodesConsumed.clear();
@@ -3220,10 +3249,11 @@ namespace gamescope
         double flX = ( wl_fixed_to_double( fSurfaceX ) * uScale / 120.0 + oState->nDestX ) / g_nOutputWidth;
         double flY = ( wl_fixed_to_double( fSurfaceY ) * uScale / 120.0 + oState->nDestY ) / g_nOutputHeight;
 
-        wlserver_lock();
-        wlserver_touchmotion( flX, flY, 0, ++m_uFakeTimestamp );
-        wlserver_touchframe();
-        wlserver_unlock();
+        wlserver_emit( [flX, flY, uFakeTime = ++m_uFakeTimestamp]
+        {
+            wlserver_touchmotion( flX, flY, 0, uFakeTime );
+            wlserver_touchframe();
+        } );
     }
     void CWaylandInputThread::Wayland_Pointer_Button( wl_pointer *pPointer, uint32_t uSerial, uint32_t uTime, uint32_t uButton, uint32_t uState )
     {
@@ -3234,9 +3264,10 @@ namespace gamescope
         if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
             return;
 
-        wlserver_lock();
-        wlserver_mousebutton( uButton, uState == WL_POINTER_BUTTON_STATE_PRESSED, ++m_uFakeTimestamp );
-        wlserver_unlock();
+        wlserver_emit( [uButton, bPress = uState == WL_POINTER_BUTTON_STATE_PRESSED, uFakeTime = ++m_uFakeTimestamp]
+        {
+            wlserver_mousebutton( uButton, bPress, uFakeTime );
+        } );
     }
     void CWaylandInputThread::Wayland_Pointer_Axis( wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis, wl_fixed_t fValue )
     {
@@ -3294,9 +3325,7 @@ namespace gamescope
         if ( flX == 0.0 && flY == 0.0 )
             return;
 
-        wlserver_lock();
-        wlserver_mousewheel( flX, flY, ++m_uFakeTimestamp );
-        wlserver_unlock();
+        wlserver_emit( [flX, flY, uFakeTime = ++m_uFakeTimestamp] { wlserver_mousewheel( flX, flY, uFakeTime ); } );
     }
 
     // Keyboard
@@ -3375,9 +3404,10 @@ namespace gamescope
         if ( !m_bKeyboardEntered )
             return;
 
-        wlserver_lock();
-        wlserver_keyboard_modifiers( uModsDepressed & 0xff, uModsLatched & 0xff, uModsLocked & 0xff, uGroup );
-        wlserver_unlock();
+        wlserver_emit( [uModsDepressed, uModsLatched, uModsLocked, uGroup]
+        {
+            wlserver_keyboard_modifiers( uModsDepressed & 0xff, uModsLatched & 0xff, uModsLocked & 0xff, uGroup );
+        } );
     }
     void CWaylandInputThread::Wayland_Keyboard_RepeatInfo( wl_keyboard *pKeyboard, int32_t nRate, int32_t nDelay )
     {
@@ -3391,14 +3421,15 @@ namespace gamescope
 		if ( !m_pBackend->m_bPointerLocked || ( !cv_wayland_mouse_relmotion_without_keyboard_focus && !m_bKeyboardEntered ) )
 			return;
 
-        wlserver_lock();
-        wlserver_mousemotion( wl_fixed_to_double( fDxUnaccel ), wl_fixed_to_double( fDyUnaccel ), ++m_uFakeTimestamp );
-        wlserver_unlock();
+        wlserver_emit( [flDx = wl_fixed_to_double( fDxUnaccel ), flDy = wl_fixed_to_double( fDyUnaccel ), uFakeTime = ++m_uFakeTimestamp]
+        {
+            wlserver_mousemotion( flDx, flDy, uFakeTime );
+        } );
     }
 
     // Touch
 
-    static std::pair<double, double> TouchToOutput( const WaylandPlaneState &state, wl_fixed_t fX, wl_fixed_t fY )
+    static glm::dvec2 TouchToOutput( const WaylandPlaneState &state, wl_fixed_t fX, wl_fixed_t fY )
     {
         double flX = ( wl_fixed_to_double( fX ) * state.uFractionalScale / 120.0 + state.nDestX ) / g_nOutputWidth;
         double flY = ( wl_fixed_to_double( fY ) * state.uFractionalScale / 120.0 + state.nDestY ) / g_nOutputHeight;
@@ -3419,11 +3450,9 @@ namespace gamescope
             return;
 
         m_TouchPlaneStates[ nId ] = *oState;
-        auto [ flX, flY ] = TouchToOutput( *oState, fX, fY );
+        glm::dvec2 vecPos = TouchToOutput( *oState, fX, fY );
 
-        wlserver_lock();
-        wlserver_touchdown( flX, flY, nId, ++m_uFakeTimestamp );
-        wlserver_unlock();
+        wlserver_emit( [vecPos, nId, uFakeTime = ++m_uFakeTimestamp] { wlserver_touchdown( vecPos.x, vecPos.y, nId, uFakeTime ); } );
     }
     void CWaylandInputThread::Wayland_Touch_Up( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, int32_t nId )
     {
@@ -3431,9 +3460,7 @@ namespace gamescope
         if ( !m_TouchPlaneStates.erase( nId ) )
             return;
 
-        wlserver_lock();
-        wlserver_touchup( nId, ++m_uFakeTimestamp );
-        wlserver_unlock();
+        wlserver_emit( [nId, uFakeTime = ++m_uFakeTimestamp] { wlserver_touchup( nId, uFakeTime ); } );
     }
     void CWaylandInputThread::Wayland_Touch_Motion( wl_touch *pTouch, uint32_t uTime, int32_t nId, wl_fixed_t fX, wl_fixed_t fY )
     {
@@ -3441,25 +3468,28 @@ namespace gamescope
         if ( iter == m_TouchPlaneStates.end() )
             return;
 
-        auto [ flX, flY ] = TouchToOutput( iter->second, fX, fY );
+        glm::dvec2 vecPos = TouchToOutput( iter->second, fX, fY );
 
-        wlserver_lock();
-        wlserver_touchmotion( flX, flY, nId, ++m_uFakeTimestamp );
-        wlserver_unlock();
+        wlserver_emit( [vecPos, nId, uFakeTime = ++m_uFakeTimestamp] { wlserver_touchmotion( vecPos.x, vecPos.y, nId, uFakeTime ); } );
     }
     void CWaylandInputThread::Wayland_Touch_Frame( wl_touch *pTouch )
     {
-        wlserver_lock();
-        wlserver_touchframe();
-        wlserver_unlock();
+        wlserver_emit( [] { wlserver_touchframe(); } );
     }
     void CWaylandInputThread::Wayland_Touch_Cancel( wl_touch *pTouch )
     {
-        wlserver_lock();
+        std::vector<int32_t> nIds;
         for ( auto &[ nId, state ] : m_TouchPlaneStates )
-            wlserver_touchup( nId, ++m_uFakeTimestamp );
-        wlserver_touchframe();
-        wlserver_unlock();
+            nIds.push_back( nId );
+        uint32_t uFakeTime = m_uFakeTimestamp + 1;
+        m_uFakeTimestamp += nIds.size();
+
+        wlserver_emit( [nIds = std::move( nIds ), uFakeTime]() mutable
+        {
+            for ( int32_t nId : nIds )
+                wlserver_touchup( nId, uFakeTime++ );
+            wlserver_touchframe();
+        } );
 
         m_TouchPlaneStates.clear();
     }

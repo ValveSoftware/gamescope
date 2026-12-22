@@ -79,9 +79,7 @@ public:
 
 	void hide()
 	{
-		wlserver_lock();
-		wlserver_mousehide();
-		wlserver_unlock( false );
+		wlserver_emit_and_wait( [&] { wlserver_mousehide(); } );
 		checkSuspension();
 	}
 
@@ -93,9 +91,6 @@ public:
 	void undirty() { getTexture(); }
 
 	xwayland_ctx_t *getCtx() const { return m_ctx; }
-
-	bool needs_server_flush() const { return m_needs_server_flush; }
-	void inform_flush() { m_needs_server_flush = false; }
 
 	void GetDesiredSize( int& nWidth, int &nHeight );
 
@@ -112,16 +107,16 @@ private:
 	bool m_bConstrained = false;
 	int m_hotspotX = 0, m_hotspotY = 0;
 
-	gamescope::OwningRc<CVulkanTexture> m_texture;
+	gamescope::PrivateRc<CVulkanTexture> m_texture;
 	bool m_dirty;
 	uint64_t m_ulLastConnectorId = 0;
 	uint64_t m_ulImageSerial = 0;
+	uint64_t m_ulClientCursorSerial = 0;
 	bool m_imageEmpty;
 
 	xwayland_ctx_t *m_ctx;
 
 	bool m_bCursorVisibleFeedback = false;
-	bool m_needs_server_flush = false;
 };
 
 extern std::vector< wlr_surface * > wayland_surfaces_deleted;
@@ -193,6 +188,8 @@ extern std::atomic<std::shared_ptr<std::string>> focusWindow_engine;
 
 void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_server);
 void gamescope_set_selection(std::string contents, GamescopeSelection eSelection);
+// Text a Wayland client copied, for the steamcompmgr thread to apply. Null drops one not applied yet.
+void gamescope_set_selection_from_wayland(std::shared_ptr<std::string> contents);
 void gamescope_set_reshade_effect(std::string effect_path);
 void gamescope_clear_reshade_effect();
 

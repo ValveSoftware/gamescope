@@ -1557,7 +1557,7 @@ namespace GamescopeWSILayer {
 
       if (!gamescopeSurface) {
         static bool s_warned = false;
-        if (!s_warned) {
+        if (!s_warned && isRunningUnderGamescope()) {
           int messageId = -1;
           messagey::ShowSimple(
             "CreateSwapchainKHR: Creating swapchain for non-Gamescope swapchain.\nHooking has failed somewhere!\nYou may have a bad Vulkan layer interfering.\nPress OK to try to power through this error, or Cancel to stop.",
@@ -1949,7 +1949,7 @@ namespace GamescopeWSILayer {
       }
       if (!anyLayer) {
         static bool s_warned = false;
-        if (!s_warned) {
+        if (!s_warned && isRunningUnderGamescope()) {
           int messageId = -1;
           messagey::ShowSimple(
             "QueuePresentKHR: Attempting to present to a non-hooked swapchain.\nHooking has failed somewhere!\nYou may have a bad Vulkan layer interfering.\nPress OK to try to power through this error, or Cancel to stop.",

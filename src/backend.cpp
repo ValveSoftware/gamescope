@@ -75,42 +75,32 @@ namespace gamescope
 
     CBaseBackendFb::~CBaseBackendFb()
     {
-        // I do not own the client buffer, but I released that in DecRef.
+        // I do not own the client buffer, but I released that in Release.
         //assert( !HasLiveReferences() );
     }
 
-    uint32_t CBaseBackendFb::IncRef()
+    uint32_t CBaseBackendFb::AddRef()
     {
-        uint32_t uRefCount = m_uRefCount++;
-        if ( !uRefCount )
+        uint32_t uRefCount = RcObjectOverridable::AddRef();
+        if ( !uRefCount && m_pClientBuffer )
         {
-            IncRefPrivate();
-
-            if ( m_pClientBuffer )
-            {
-                wlserver_lock();
-                wlr_buffer_lock( m_pClientBuffer );
-                wlserver_unlock( false );
-            }
+            wlserver_emit_and_wait( [pClientBuffer = m_pClientBuffer] { wlr_buffer_lock( pClientBuffer ); } );
         }
 
         return uRefCount;
     }
-    uint32_t CBaseBackendFb::DecRef()
+    uint32_t CBaseBackendFb::Release()
     {
-        uint32_t uRefCount = --m_uRefCount;
+        // The last public ref drops the private one it took, which can delete this.
+        PrivateRc<CBaseBackendFb> pThis = this;
+        uint32_t uRefCount = RcObjectOverridable::Release();
         if ( !uRefCount )
         {
             m_pReleasePoint = nullptr;
             if ( m_pClientBuffer )
             {
-                wlserver_lock();
-                wlr_buffer_unlock( m_pClientBuffer );
-                wlserver_unlock();
+                wlserver_emit( [pClientBuffer = m_pClientBuffer] { wlr_buffer_unlock( pClientBuffer ); } );
             }
-
-            // Potentially release now!
-            DecRefPrivate();
         }
 
         return uRefCount;
@@ -125,9 +115,7 @@ namespace gamescope
         m_pClientBuffer = pClientBuffer;
         if ( GetRefCount() )
         {
-            wlserver_lock();
-            wlr_buffer_lock( m_pClientBuffer );
-            wlserver_unlock( false );
+            wlserver_emit_and_wait( [pClientBuffer = m_pClientBuffer] { wlr_buffer_lock( pClientBuffer ); } );
         }
 
         m_pReleasePoint = nullptr;
@@ -142,9 +130,7 @@ namespace gamescope
 
         if ( m_pClientBuffer && GetRefCount() )
         {
-            wlserver_lock();
-            wlr_buffer_unlock( m_pClientBuffer );
-            wlserver_unlock();
+            wlserver_emit( [pClientBuffer = m_pClientBuffer] { wlr_buffer_unlock( pClientBuffer ); } );
             m_pClientBuffer = nullptr;
         }
     }

@@ -353,6 +353,8 @@ create_color_mgmt_luts(const gamescope_color_mgmt_t& newColorMgmt, gamescope_col
 		{
 			memcpy(g_ColorMgmtLuts[nInputEOTF].lut1d, g_ColorMgmtLutsOverride[nInputEOTF].lut1d, sizeof(g_ColorMgmtLutsOverride[nInputEOTF].lut1d));
 			memcpy(g_ColorMgmtLuts[nInputEOTF].lut3d, g_ColorMgmtLutsOverride[nInputEOTF].lut3d, sizeof(g_ColorMgmtLutsOverride[nInputEOTF].lut3d));
+			outColorMgmtLuts[nInputEOTF].vScanoutGain = glm::vec3( 1.0f );
+			outColorMgmtLuts[nInputEOTF].bShaperIdentity = false;
 		}
 		else
 		{
@@ -383,10 +385,14 @@ create_color_mgmt_luts(const gamescope_color_mgmt_t& newColorMgmt, gamescope_col
 					// xwm_log.infof("G22 -> PQ");
 				}
 
+				// Virtual connectors send uncomposited SDR layers without a color transform.
+				const bool bVirtualSDROutput = GetBackend()->UsesVirtualConnectors() && newColorMgmt.outputEncodingEOTF == EOTF_Gamma22;
+				const float flSDRGamutWideness = bVirtualSDROutput ? -1.f : newColorMgmt.sdrGamutWideness;
+
 				// The final display colorimetry is used to build the output mapping, as we want a gamut-aware handling
 				// for sdrGamutWideness indepdendent of the output encoding (for SDR data), and when mapping SDR -> PQ output
 				// we only want to utilize a portion of the gamut the actual display can reproduce
-				buildSDRColorimetry( &inputColorimetry, &colorMapping, newColorMgmt.sdrGamutWideness, displayColorimetry );
+				buildSDRColorimetry( &inputColorimetry, &colorMapping, flSDRGamutWideness, displayColorimetry );
 			}
 			else if ( inputEOTF == EOTF_PQ )
 			{
@@ -442,6 +448,9 @@ create_color_mgmt_luts(const gamescope_color_mgmt_t& newColorMgmt, gamescope_col
 				displayColorimetry,
 				newColorMgmt.outputVirtualWhite, newColorMgmt.chromaticAdaptationMode,
 				colorMapping, newColorMgmt.nightmode, tonemapping, pLook, flGain );
+
+			outColorMgmtLuts[nInputEOTF].vScanoutGain = calcScanoutGain( inputEOTF, newColorMgmt.outputEncodingEOTF, newColorMgmt.nightmode );
+			outColorMgmtLuts[nInputEOTF].bShaperIdentity = BIsShaperIdentity( inputEOTF, newColorMgmt.outputEncodingEOTF, flGain );
 
 			// Create quantized output luts
 			for ( size_t i=0, end = g_tmpLut1d.dataR.size(); i<end; ++i )
@@ -762,7 +771,7 @@ bool set_color_mgmt_enabled( bool bEnabled )
 	return true;
 }
 
-static gamescope::OwningRc<CVulkanTexture> s_MuraCorrectionImage[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT];
+static gamescope::PrivateRc<CVulkanTexture> s_MuraCorrectionImage[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT];
 static std::shared_ptr<gamescope::BackendBlob> s_MuraCTMBlob[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT];
 static float g_flMuraScale = 1.0f;
 static bool g_bMuraCompensationDisabled = false;
@@ -958,6 +967,11 @@ struct ignore {
 gamescope::CAsyncWaiter<gamescope::Rc<commit_t>> g_ImageWaiter{ "gamescope_img" };
 
 gamescope::CWaiter g_SteamCompMgrWaiter;
+
+static bool win_is_layer_overlay( steamcompmgr_win_t *w )
+{
+	return w && w->isExternalOverlay && w->type == steamcompmgr_win_type_t::XDG;
+}
 
 Window x11_win(steamcompmgr_win_t *w) {
 	if (w == nullptr)
@@ -1217,6 +1231,8 @@ uint32_t g_uCurrentBasePlaneAppID = 0;
 bool g_bCurrentBasePlaneIsFifo = false;
 
 static int g_nSteamCompMgrTargetFPS = 0;
+// Limit requested with --framerate-limit. Used whenever no refresh cycle override sets the FPS cap.
+static int g_nSteamCompMgrBaseTargetFPS = 0;
 static uint64_t g_uDynamicRefreshEqualityTime = 0;
 static int g_nDynamicRefreshRate[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT] = { 0, 0 };
 // Delay to stop modes flickering back and forth.
@@ -1236,7 +1252,7 @@ static void _update_app_target_refresh_cycle()
 	int target_fps = g_nCombinedAppRefreshCycleOverride[type];
 
 	g_nDynamicRefreshRate[ type ] = 0;
-	g_nSteamCompMgrTargetFPS = 0;
+	g_nSteamCompMgrTargetFPS = g_nSteamCompMgrBaseTargetFPS;
 
 	if ( !target_fps )
 	{
@@ -1361,7 +1377,7 @@ struct VRSessionPollState_t
 };
 static VRSessionPollState_t *s_pVRSessionPollState = nullptr;
 
-// Only touched on the steamcompmgr thread, so safe under wlserver_lock.
+// Only touched by the steamcompmgr thread, or by the Wayland thread while that waits on it.
 static bool s_bVRSessionActive = false;
 static std::unordered_set<pid_t> s_setVRClientPids;
 
@@ -1767,7 +1783,7 @@ find_win(xwayland_ctx_t *ctx, Window id, bool find_children = true)
 {
 	steamcompmgr_win_t	*w;
 
-	if (id == None)
+	if (id == None || id == PointerRoot)
 	{
 		return NULL;
 	}
@@ -1851,21 +1867,21 @@ import_commit (
 		commit->fifo = false;
 	}
 
-	if ( gamescope::OwningRc<CVulkanTexture> pTexture = s_BufferMemos.LookupVulkanTexture( buf ) )
+	if ( gamescope::PrivateRc<CVulkanTexture> pTexture = s_BufferMemos.LookupVulkanTexture( buf ) )
 	{
-		// Going from OwningRc -> Rc now.
+		// Going from PrivateRc -> Rc now.
 		commit->vulkanTex = pTexture;
 		return commit;
 	}
 
 	struct wlr_dmabuf_attributes dmabuf = {0};
-	gamescope::OwningRc<gamescope::IBackendFb> pBackendFb;
+	gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb;
 	if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
 	{
 		pBackendFb = GetBackend()->ImportDmabufToBackend( &dmabuf );
 	}
 
-	gamescope::OwningRc<CVulkanTexture> pOwnedTexture = vulkan_create_texture_from_wlr_buffer( buf, std::move( pBackendFb ) );
+	gamescope::PrivateRc<CVulkanTexture> pOwnedTexture = vulkan_create_texture_from_wlr_buffer( buf, std::move( pBackendFb ) );
 
 	if ( pOwnedTexture == nullptr ) {
 		// Failed to create Vulkan texture from Wayland buffer for some reason.
@@ -1938,6 +1954,12 @@ window_last_done_commit_id( steamcompmgr_win_t *w )
 		return 0;
 
 	return pCommit->commitID;
+}
+
+static bool
+external_overlay_ready( steamcompmgr_win_t *w )
+{
+	return w->opacity && window_has_commits( w );
 }
 
 // For Steam, etc.
@@ -2021,20 +2043,21 @@ MouseCursor::MouseCursor(xwayland_ctx_t *ctx)
 
 void MouseCursor::UpdatePosition()
 {
-	wlserver_lock();
-	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
-	m_bConstrained = !!pConstraint;
-	if ( pConstraint && pConstraint->current.cursor_hint.enabled )
+	wlserver_emit_and_wait( [&]
 	{
-		m_x = pConstraint->current.cursor_hint.x;
-		m_y = pConstraint->current.cursor_hint.y;
-	}
-	else
-	{
-		m_x = wlserver.mouse_surface_cursorx;
-		m_y = wlserver.mouse_surface_cursory;
-	}
-	wlserver_unlock();
+		struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+		m_bConstrained = !!pConstraint;
+		if ( pConstraint && pConstraint->current.cursor_hint.enabled )
+		{
+			m_x = pConstraint->current.cursor_hint.x;
+			m_y = pConstraint->current.cursor_hint.y;
+		}
+		else
+		{
+			m_x = wlserver.mouse_surface_cursorx;
+			m_y = wlserver.mouse_surface_cursory;
+		}
+	} );
 }
 
 void MouseCursor::checkSuspension()
@@ -2055,10 +2078,11 @@ void MouseCursor::checkSuspension()
 				// if the window (ie. Steam) doesn't want hover/focus events.
 				if ( window_wants_no_focus_when_mouse_hidden(window) )
 				{
-					wlserver_lock();
-					wlserver_fake_mouse_pos( window->GetGeometry().nWidth - 1, window->GetGeometry().nHeight - 1 );
-					wlserver_mousehide();
-					wlserver_unlock();
+					wlserver_emit_and_wait( [&]
+					{
+						wlserver_fake_mouse_pos( window->GetGeometry().nWidth - 1, window->GetGeometry().nHeight - 1 );
+						wlserver_mousehide();
+					} );
 				}
 			}
 
@@ -2209,15 +2233,42 @@ bool MouseCursor::getTexture()
 	if ( pNestedFocus && pNestedFocus->ulNestedCursorSerial != m_ulImageSerial )
 		m_dirty = true;
 
+	uint64_t ulClientCursorSerial = wlserver_client_cursor_serial();
+	ClientCursorImage_t clientImage;
+	if ( ulClientCursorSerial != m_ulClientCursorSerial )
+	{
+		m_ulClientCursorSerial = ulClientCursorSerial;
+		m_dirty = true;
+	}
+	if ( m_dirty && ulClientCursorSerial )
+		clientImage = wlserver_client_cursor_image();
+
 	if (!m_dirty) {
 		return !m_imageEmpty;
 	}
 
-	auto *image = XFixesGetCursorImage(m_ctx->dpy);
+	XFixesCursorImage clientXImage{};
+	std::vector<unsigned long> clientXPixels;
+	XFixesCursorImage *image = nullptr;
+	if ( ulClientCursorSerial )
+	{
+		clientXPixels.assign( clientImage.pixels.begin(), clientImage.pixels.end() );
+		clientXImage.width = clientImage.nWidth;
+		clientXImage.height = clientImage.nHeight;
+		clientXImage.xhot = clientImage.nHotspotX;
+		clientXImage.yhot = clientImage.nHotspotY;
+		clientXImage.pixels = clientXPixels.data();
+		image = &clientXImage;
+	}
+	else
+	{
+		image = XFixesGetCursorImage(m_ctx->dpy);
+	}
 
 	if (!image) {
 		return false;
 	}
+	auto freeImage = [&]() { if ( image != &clientXImage ) XFree( image ); };
 
 	// Unique across Xwaylands, so a focus can tell whose read it last sent.
 	static uint64_t s_ulCursorImageSerial = 0;
@@ -2244,7 +2295,8 @@ bool MouseCursor::getTexture()
 	// Assume the cursor is fully translucent unless proven otherwise.
 	bool bNoCursor = true;
 
-	std::vector<uint32_t> cursorBuffer;
+	// Even an empty client image needs storage for the full-surface scan.
+	std::vector<uint32_t> cursorBuffer( surfaceWidth * surfaceHeight );
 
 	int nContentWidth = image->width;
 	int nContentHeight = image->height;
@@ -2266,7 +2318,6 @@ bool MouseCursor::getTexture()
 									 (unsigned char *)resizeBuffer.data(), nDesiredWidth, nDesiredHeight, 0,
 									 4, 3, STBIR_FLAG_ALPHA_PREMULTIPLIED );
 
-			cursorBuffer = std::vector<uint32_t>(surfaceWidth * surfaceHeight);
 			for (int i = 0; i < nDesiredHeight; i++)
 			{
 				for (int j = 0; j < nDesiredWidth; j++)
@@ -2283,7 +2334,6 @@ bool MouseCursor::getTexture()
 		}
 		else
 		{
-			cursorBuffer = std::vector<uint32_t>(surfaceWidth * surfaceHeight);
 			for (int i = 0; i < image->height; i++)
 			{
 				for (int j = 0; j < image->width; j++)
@@ -2320,6 +2370,7 @@ bool MouseCursor::getTexture()
 	if (m_imageEmpty) {
 		if ( pNestedFocus )
 			pMouseConnector->GetNestedHints()->SetCursorImage( nullptr );
+		freeImage();
 		return false;
 	}
 
@@ -2348,7 +2399,7 @@ bool MouseCursor::getTexture()
 	}
 
 	assert(m_texture);
-	XFree(image);
+	freeImage();
 
 	return true;
 }
@@ -2383,6 +2434,17 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 
 	int32_t sourceWidth = window->GetGeometry().nWidth;
 	int32_t sourceHeight = window->GetGeometry().nHeight;
+
+	// Compositing scales a native window by its buffer size.
+	if ( window->type == steamcompmgr_win_type_t::XDG && sourceWidth > 0 && sourceHeight > 0 )
+	{
+		const int32_t nBufferWidth = window->xdg().surface.nBufferWidth;
+		const int32_t nBufferHeight = window->xdg().surface.nBufferHeight;
+		winX = winX * nBufferWidth / sourceWidth;
+		winY = winY * nBufferHeight / sourceHeight;
+		sourceWidth = nBufferWidth;
+		sourceHeight = nBufferHeight;
+	}
 
 	if ( fit )
 	{
@@ -2471,8 +2533,9 @@ void MouseCursor::updateCursorFeedback( bool bForce )
 	XChangeProperty(m_ctx->dpy, m_ctx->root, m_ctx->atoms.gamescopeCursorVisibleFeedback, XA_CARDINAL, 32, PropModeReplace,
 		(unsigned char *)&value, 1 );
 
+	XFlush(m_ctx->dpy);
+
 	m_bCursorVisibleFeedback = bVisible;
-	m_needs_server_flush = true;
 }
 
 static void
@@ -2543,6 +2606,7 @@ namespace PaintWindowFlag
 	static const uint32_t CoverageMode = 1u << 6;
 	static const uint32_t ClampToOutput = 1u << 7;
 	static const uint32_t SubpixelOffsets = 1u << 8;
+	static const uint32_t SurfaceTree = 1u << 9;
 }
 using PaintWindowFlags = uint32_t;
 
@@ -2583,6 +2647,22 @@ static WindowTransform_t compute_window_transform( const gamescope::Rc<commit_t>
 	int32_t sourceWidth, sourceHeight;
 	int32_t baseWidth, baseHeight;
 	float drawXOffset = 0, drawYOffset = 0;
+
+	if ( ( flags & PaintWindowFlag::NoScale ) && win_is_layer_overlay( w ) )
+	{
+		float flRatio, flOffsetX, flOffsetY;
+		wlserver_layer_overlay_fit( currentOutputWidth, currentOutputHeight, flRatio, flOffsetX, flOffsetY );
+		flOffsetX = truncf( flOffsetX + w->xdg().surface.nLayerX * flRatio );
+		flOffsetY = truncf( flOffsetY + w->xdg().surface.nLayerY * flRatio );
+
+		WindowTransform_t transform;
+		transform.currentScaleRatio = { flRatio, flRatio };
+		transform.scale = { 1.0f / flRatio, 1.0f / flRatio };
+		transform.offset = { -flOffsetX, -flOffsetY };
+		transform.focusedScale = transform.scale;
+		transform.focusedOffset = transform.offset;
+		return transform;
+	}
 
 	if ( flags & PaintWindowFlag::NoScale )
 	{
@@ -2707,7 +2787,7 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 	if ( !tex || !tex->buf )
 		return;
 
-	gamescope::OwningRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( tex->buf );
+	gamescope::PrivateRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( tex->buf );
 	if ( !pTex )
 		return;
 
@@ -2885,32 +2965,33 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 
 	// Subsurfaces and popups are painted here instead of paint_all so their
 	// layers are drawn above the base plane they belong to.
-	if ( layer && ( flags & PaintWindowFlag::BasePlane ) && lastCommit )
+	if ( layer && ( flags & ( PaintWindowFlag::BasePlane | PaintWindowFlag::SurfaceTree ) ) && lastCommit )
 	{
 		struct wlr_surface *rootSurface = lastCommit->surf;
 		if ( rootSurface )
 		{
-			wlserver_lock();
-			if ( w->type != steamcompmgr_win_type_t::XDG || rootSurface == w->main_surface() )
+			wlserver_emit_and_wait( [&]
 			{
-				static bool s_bWarnedAboutBelowSubsurfaces = false;
-				if ( !s_bWarnedAboutBelowSubsurfaces && !wl_list_empty( &rootSurface->current.subsurfaces_below ) )
+				if ( rootSurface == w->main_surface() || rootSurface == w->override_surface() )
 				{
-					non_toplevel_log.warnf( "ignoring below subsurfaces" );
-					s_bWarnedAboutBelowSubsurfaces = true;
-				}
+					static bool s_bWarnedAboutBelowSubsurfaces = false;
+					if ( !s_bWarnedAboutBelowSubsurfaces && !wl_list_empty( &rootSurface->current.subsurfaces_below ) )
+					{
+						non_toplevel_log.warnf( "ignoring below subsurfaces" );
+						s_bWarnedAboutBelowSubsurfaces = true;
+					}
 
-				struct wlr_subsurface *sub;
-				wl_list_for_each( sub, &rootSurface->current.subsurfaces_above, current.link )
-					paint_subsurface_tree( sub, 0, 0, layer, g_zposSubsurface, frameInfo, 0 );
+					struct wlr_subsurface *sub;
+					wl_list_for_each( sub, &rootSurface->current.subsurfaces_above, current.link )
+						paint_subsurface_tree( sub, 0, 0, layer, g_zposSubsurface, frameInfo, 0 );
 
-				if ( struct wlr_xdg_surface *xdgSurface = wlr_xdg_surface_try_from_wlr_surface( rootSurface ) )
-				{
-					PopupPaintData_t popupData = { layer, g_zposSubsurface, frameInfo };
-					wlr_xdg_surface_for_each_popup_surface( xdgSurface, paint_popup_surface, &popupData );
+					if ( struct wlr_xdg_surface *xdgSurface = wlr_xdg_surface_try_from_wlr_surface( rootSurface ) )
+					{
+						PopupPaintData_t popupData = { layer, g_zposSubsurface, frameInfo };
+						wlr_xdg_surface_for_each_popup_surface( xdgSurface, paint_popup_surface, &popupData );
+					}
 				}
-			}
-			wlserver_unlock();
+			} );
 		}
 	}
 
@@ -2967,6 +3048,18 @@ static void update_touch_scaling( const struct FrameInfo_t *frameInfo )
 	focusedWindowScaleY = frameInfo->focusedWindowScale.y;
 	focusedWindowOffsetX = frameInfo->focusedWindowOffset.x;
 	focusedWindowOffsetY = frameInfo->focusedWindowOffset.y;
+}
+
+// Layer overlays are hit-tested with the transform the last frame latched.
+static void refresh_overlay_pointer_target()
+{
+	static std::tuple<float, float, float, float, std::pair<int, int>> s_LastHitTestSpace;
+	auto hitTestSpace = std::make_tuple( focusedWindowScaleX, focusedWindowScaleY, focusedWindowOffsetX, focusedWindowOffsetY, wlserver_get_layer_space() );
+	if ( hitTestSpace == s_LastHitTestSpace )
+		return;
+	s_LastHitTestSpace = hitTestSpace;
+
+	wlserver_emit_and_wait( [&] { wlserver_refresh_overlay_pointer_target(); } );
 }
 
 // Paint the ancestors nearest the pick that fit the layer budget, the override included.
@@ -3069,11 +3162,41 @@ static void paint_pipewire()
 	if ( !bAppIdMatches )
 		return;
 
+	steamcompmgr_win_t *pExternalOverlay = ( !ulFocusAppId && pFocus->externalOverlayWindow && pFocus->externalOverlayWindow->opacity )
+		? pFocus->externalOverlayWindow : nullptr;
+
+	uint64_t ulExternalOverlayState = 0;
+	if ( !ulFocusAppId )
+	{
+		auto addVisible = [&]( steamcompmgr_win_t *w )
+		{
+			const uint64_t ulCommitId = ( w && w->opacity ) ? window_last_done_commit_id( w ) : 0;
+			if ( !ulCommitId )
+				return;
+
+			ulExternalOverlayState = ( ulExternalOverlayState * 31 + w->seq ) * 31 + w->opacity;
+			// X11 overlays are left out because mangoapp commits after every game frame and would flood the stream.
+			if ( win_is_layer_overlay( w ) )
+				ulExternalOverlayState = ulExternalOverlayState * 31 + ulCommitId;
+		};
+		addVisible( pFocus->externalOverlayWindow );
+		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
+			addVisible( extra );
+	}
+
+	steamcompmgr_win_t *pOverlay = ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity )
+		? pFocus->overlayWindow : nullptr;
+	const uint64_t ulOverlayCommitId = window_last_done_commit_id( pOverlay );
+	const uint32_t uOverlayOpacity = ulOverlayCommitId ? pOverlay->opacity : 0;
+
 	// If the commits are the same as they were last time, don't repaint and don't push a new buffer on the stream.
 	static uint64_t s_ulLastFocusCommitId = 0;
 	static uint64_t s_ulLastOverrideCommitId = 0;
 	static uint64_t s_ulLastUnderlayCommitId = 0;
 	static uint64_t s_ulLastDecorationCommitId = 0;
+	static uint64_t s_ulLastExternalOverlayState = 0;
+	static uint64_t s_ulLastOverlayCommitId = 0;
+	static uint32_t s_uLastOverlayOpacity = 0;
 
 	uint64_t ulFocusCommitId = window_last_done_commit_id( pFocus->focusWindow );
 	uint64_t ulOverrideCommitId = window_last_done_commit_id( pFocus->overrideWindow );
@@ -3090,13 +3213,19 @@ static void paint_pipewire()
 	if ( ulFocusCommitId == s_ulLastFocusCommitId &&
 	     ulOverrideCommitId == s_ulLastOverrideCommitId &&
 	     ulUnderlayCommitId == s_ulLastUnderlayCommitId &&
-	     ulDecorationCommitId == s_ulLastDecorationCommitId )
+	     ulDecorationCommitId == s_ulLastDecorationCommitId &&
+	     ulExternalOverlayState == s_ulLastExternalOverlayState &&
+	     ulOverlayCommitId == s_ulLastOverlayCommitId &&
+	     uOverlayOpacity == s_uLastOverlayOpacity )
 		return;
 
 	s_ulLastFocusCommitId = ulFocusCommitId;
 	s_ulLastOverrideCommitId = ulOverrideCommitId;
 	s_ulLastUnderlayCommitId = ulUnderlayCommitId;
 	s_ulLastDecorationCommitId = ulDecorationCommitId;
+	s_ulLastExternalOverlayState = ulExternalOverlayState;
+	s_ulLastOverlayCommitId = ulOverlayCommitId;
+	s_uLastOverlayOpacity = uOverlayOpacity;
 
 	uint32_t uWidth = s_pPipewireBuffer->texture->width();
 	uint32_t uHeight = s_pPipewireBuffer->texture->height();
@@ -3113,10 +3242,10 @@ static void paint_pipewire()
 	steamcompmgr_win_t *fit = pFocus->overrideWindow;
 
 	// Leave room for the overlay painted below.
-	const int nReservedLayers = ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity ) ? 1 : 0;
+	const int nReservedLayers = ( ulOverlayCommitId ? 1 : 0 ) + ( pExternalOverlay ? 1 : 0 );
 	frameInfo.nReservedLayers = nReservedLayers;
 
-	paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, 0, 1.0f, fit );
+	paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, PaintWindowFlag::SurfaceTree, 1.0f, fit );
 
 	if ( !pFocus->focusWindow->isSteamStreamingClient )
 		paint_override_underlays( pFocus, pFocus->focusWindow, &frameInfo, nullptr, nReservedLayers );
@@ -3137,9 +3266,46 @@ static void paint_pipewire()
 		}
 	}
 
-	if ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity )
+	auto paintExternalOverlay = [&]( steamcompmgr_win_t *w )
 	{
-		paint_window( pFocus, pFocus->overlayWindow, pFocus->overlayWindow, &frameInfo, nullptr, PaintWindowFlag::DrawBorders | PaintWindowFlag::NoFilter |
+		gamescope::Rc<commit_t> lastCommit;
+		get_window_last_done_commit( w, lastCommit );
+
+		FrameInfo_t::Layer_t *pLayer = paint_window_commit( lastCommit, w, w, &frameInfo, nullptr,
+			PaintWindowFlag::NoScale | PaintWindowFlag::NoFilter | ( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 ) );
+
+		// NoScale is 1:1 in stream pixels while X11 overlay content is laid out in output pixels.
+		if ( pLayer && !win_is_layer_overlay( w ) )
+		{
+			const float flScale = std::max( uBackupWidth / float( uWidth ), uBackupHeight / float( uHeight ) );
+			pLayer->scale.x *= flScale;
+			pLayer->scale.y *= flScale;
+		}
+	};
+
+	if ( pExternalOverlay )
+		paintExternalOverlay( pExternalOverlay );
+
+	if ( !ulFocusAppId )
+	{
+		const int nStillReserved = nReservedLayers - ( pExternalOverlay ? 1 : 0 );
+		int nVisible = 0;
+		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
+			nVisible += external_overlay_ready( extra ) ? 1 : 0;
+		int nDrop = nVisible - ( k_nMaxLayers - nStillReserved - frameInfo.layers.count() );
+
+		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
+		{
+			if ( !external_overlay_ready( extra ) || nDrop-- > 0 )
+				continue;
+
+			paintExternalOverlay( extra );
+		}
+	}
+
+	if ( ulOverlayCommitId )
+	{
+		paint_window( pFocus, pOverlay, pOverlay, &frameInfo, nullptr, PaintWindowFlag::DrawBorders | PaintWindowFlag::NoFilter |
 				( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 )  );
 	}
 
@@ -3440,15 +3606,34 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 	// If we have any layers that aren't a cursor or overlay, then we have valid contents for presentation.
 	const bool bValidContents = frameInfo.layers.count() > 0;
 
-  	if (externalOverlay && cv_paint_external_overlay_plane )
+	if ( cv_paint_external_overlay_plane )
 	{
-		if (externalOverlay->opacity)
+		const PaintWindowFlags uExternalOverlayFlags = PaintWindowFlag::NoScale | PaintWindowFlag::NoFilter |
+			( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 );
+		int nStillReserved = nReservedLayers;
+
+		if ( externalOverlay && externalOverlay->opacity )
 		{
-			paint_window(pFocus, externalOverlay, externalOverlay, &frameInfo, pFocus->cursor, PaintWindowFlag::NoScale | PaintWindowFlag::NoFilter |
-				( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 ) );
+			paint_window( pFocus, externalOverlay, externalOverlay, &frameInfo, pFocus->cursor, uExternalOverlayFlags );
+			nStillReserved--;
 
 			if ( externalOverlay == pFocus->inputFocusWindow && pFocus == GetCurrentMouseFocus() )
 				update_touch_scaling( &frameInfo );
+		}
+
+		int nVisible = 0;
+		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
+			nVisible += external_overlay_ready( extra ) ? 1 : 0;
+		int nDrop = nVisible - ( k_nMaxLayers - nStillReserved - frameInfo.layers.count() );
+		if ( nDrop > 0 )
+			focus_log.debugf( "Dropping %d external overlays, out of layers", nDrop );
+
+		for ( steamcompmgr_win_t *extra : pFocus->extraExternalOverlayWindows )
+		{
+			if ( !external_overlay_ready( extra ) || nDrop-- > 0 )
+				continue;
+
+			paint_window( pFocus, extra, extra, &frameInfo, pFocus->cursor, uExternalOverlayFlags );
 		}
 	}
 
@@ -3644,10 +3829,11 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 	commit_t *pTornCommit = async && pConnector ? pFocus->HeldCommits[ HELD_COMMIT_BASE ].get() : nullptr;
 	if ( pTornCommit && pTornCommit->present_timing.serial )
 	{
-		wlserver_lock();
-		wlserver_present_timing_report( pTornCommit->present_timing, pTornCommit->present_time, pTornCommit->latch_time,
-			pTornCommit->predicted_present_time, pTornCommit->earliest_present_time, pTornCommit->earliest_latch_time );
-		wlserver_unlock();
+		wlserver_emit_and_wait( [&]
+		{
+			wlserver_present_timing_report( pTornCommit->present_timing, pTornCommit->present_time, pTornCommit->latch_time,
+				pTornCommit->predicted_present_time, pTornCommit->earliest_present_time, pTornCommit->earliest_latch_time );
+		} );
 	}
 
 	std::optional<gamescope::GamescopeScreenshotInfo> oScreenshotInfo =
@@ -3770,7 +3956,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 					screenshotFrameInfo.shaperLut[nInputEOTF] = luts[nInputEOTF].vk_lut1d;
 				}
 
-				paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &screenshotFrameInfo, nullptr, PaintWindowFlag::SubpixelOffsets, 1.0f, pFocus->overrideWindow );
+				paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &screenshotFrameInfo, nullptr, PaintWindowFlag::SubpixelOffsets | PaintWindowFlag::SurfaceTree, 1.0f, pFocus->overrideWindow );
 				if ( !pFocus->focusWindow->isSteamStreamingClient )
 					paint_override_underlays( pFocus, pFocus->focusWindow, &screenshotFrameInfo, nullptr, 0, PaintWindowFlag::SubpixelOffsets );
 				if ( pFocus->overrideWindow && !pFocus->focusWindow->isSteamStreamingClient )
@@ -4030,12 +4216,13 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 
 				if ( bScreenshotSuccess && oScreenshotInfo->bWaylandRequested )
 				{
-						wlserver_lock();
-						for ( const auto &control : wlserver.gamescope_controls )
+						wlserver_emit( [sPath = oScreenshotInfo->szScreenshotPath]
 						{
-							gamescope_control_send_screenshot_taken( control, oScreenshotInfo->szScreenshotPath.c_str() );
-						}
-						wlserver_unlock();
+							for ( const auto &control : wlserver.gamescope_controls )
+							{
+								gamescope_control_send_screenshot_taken( control, sPath.c_str() );
+							}
+						} );
 				}
 			});
 
@@ -4276,6 +4463,19 @@ win_maybe_a_dropdown( steamcompmgr_win_t *w )
 }
 
 static bool
+win_is_click_through( steamcompmgr_win_t *w )
+{
+	if ( w->type != steamcompmgr_win_type_t::XWAYLAND )
+		return false;
+
+	if ( w->xwayland().bEmptyInput )
+		return true;
+
+	const uint32_t uClickThroughStyle = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+	return w->hasHwndStyleEx && ( w->hwndStyleEx & uClickThroughStyle ) == uClickThroughStyle;
+}
+
+static bool
 win_is_disabled( steamcompmgr_win_t *w )
 {
 	if ( !w->hasHwndStyle )
@@ -4312,6 +4512,9 @@ is_focus_priority_greater( steamcompmgr_win_t *a, steamcompmgr_win_t *b )
 	if ( win_is_useless( a ) != win_is_useless( b ) )
 		return !win_is_useless( a );
 
+	if ( win_is_click_through( a ) != win_is_click_through( b ) )
+		return !win_is_click_through( a );
+
 	if ( win_maybe_a_dropdown( a ) != win_maybe_a_dropdown( b ) )
 		return !win_maybe_a_dropdown( a );
 
@@ -4322,6 +4525,9 @@ is_focus_priority_greater( steamcompmgr_win_t *a, steamcompmgr_win_t *b )
 	// See https://github.com/Plagman/gamescope/issues/87
 	if ( win_skip_and_not_fullscreen( a ) != win_skip_and_not_fullscreen( b ) )
 		return !win_skip_and_not_fullscreen( a );
+
+	if ( a->isIconic != b->isIconic )
+		return !a->isIconic;
 
 	// Prefer normal windows over dialogs
 	// if we are an override redirect/dropdown window.
@@ -4383,7 +4589,7 @@ static bool is_good_override_candidate( steamcompmgr_win_t *override, steamcompm
 
 	// Non-interactive same-app helpers get painted as decorations instead.
 	// Other same-app cross-process popups still need the override's input path.
-	if ( is_same_app_override_decoration( override, focus ) )
+	if ( is_same_app_override_decoration( override, focus ) || win_is_click_through( override ) )
 		return false;
 
 	if ( override->pid != focus->pid && !windows_share_app( override, focus ) )
@@ -4488,8 +4694,14 @@ resize_window_to_desired_geometry( xwayland_ctx_t *ctx, steamcompmgr_win_t *w )
 {
 	if ( win_has_game_id( w ) )
 	{
-		if ( window_is_fullscreen( w ) || ctx->force_windows_fullscreen )
+		if ( window_is_fullscreen( w ) || w->isMaximized || ctx->force_windows_fullscreen )
 		{
+			if ( w->isMaximized && !w->restoreWidth && !w->restoreHeight )
+			{
+				w->restoreWidth = w->GetGeometry().nWidth;
+				w->restoreHeight = w->GetGeometry().nHeight;
+			}
+
 			bool bIsSteam = window_is_steam( w );
 			int fs_width  = ctx->root_width;
 			int fs_height = ctx->root_height;
@@ -4502,6 +4714,15 @@ resize_window_to_desired_geometry( xwayland_ctx_t *ctx, steamcompmgr_win_t *w )
 
 			if ( w->GetGeometry().nWidth != fs_width || w->GetGeometry().nHeight != fs_height || globalScaleRatio != 1.0f )
 				XResizeWindow( ctx->dpy, w->xwayland().id, fs_width, fs_height );
+		}
+		else if ( w->restoreWidth || w->restoreHeight )
+		{
+			if ( (unsigned)w->GetGeometry().nWidth != w->restoreWidth ||
+				 (unsigned)w->GetGeometry().nHeight != w->restoreHeight )
+				XResizeWindow( ctx->dpy, w->xwayland().id, w->restoreWidth, w->restoreHeight );
+
+			w->restoreWidth = 0;
+			w->restoreHeight = 0;
 		}
 		else
 		{
@@ -4609,7 +4830,7 @@ found:;
 				bool is_dropdown = maybe ? win_maybe_a_dropdown( candidate ) : win_is_override_redirect( candidate );
 				if ( ( !override_focus || candidate != override_focus ) && candidate != focus &&
 					( ( !override_focus && candidate->xwayland().transientFor == focus->xwayland().id ) || ( override_focus && candidate->xwayland().transientFor == override_focus->xwayland().id ) ) &&
-					 is_dropdown)
+					 is_dropdown && !win_is_click_through( candidate ) )
 				{
 					bFoundTransient = true;
 					override_focus = candidate;
@@ -4639,7 +4860,8 @@ found:;
 					if ( candidate->type != steamcompmgr_win_type_t::XWAYLAND )
 						continue;
 
-					if ( candidate != focus && candidate->xwayland().transientFor == focus->xwayland().id && !win_maybe_a_dropdown( candidate ) )
+					if ( candidate != focus && candidate->xwayland().transientFor == focus->xwayland().id &&
+						!candidate->isIconic && !win_maybe_a_dropdown( candidate ) && !win_is_click_through( candidate ) )
 					{
 						bFoundTransient = true;
 						focus = candidate;
@@ -4779,17 +5001,116 @@ found:;
 	return vecPossibleFocusWindows;
  }
 
-static void set_wm_state( xwayland_ctx_t *ctx, Window win, uint32_t state )
+static void set_wm_state( xwayland_ctx_t *ctx, steamcompmgr_win_t *w, uint32_t state )
 {
-	uint32_t wmState[] = { state, None };
-	XChangeProperty(ctx->dpy, win, ctx->atoms.WMStateAtom, ctx->atoms.WMStateAtom, 32,
+	w->isIconic = ( state == ICCCM_ICONIC_STATE );
+	unsigned long wmState[] = { state, None };
+	XChangeProperty(ctx->dpy, w->xwayland().id, ctx->atoms.WMStateAtom, ctx->atoms.WMStateAtom, 32,
 				PropModeReplace, (unsigned char *)wmState,
 				sizeof(wmState) / sizeof(wmState[0]));
 }
 
-void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win_t* > &vecPossibleFocusWindows )
+static Bool match_our_property_notify( Display *dpy, XEvent *ev, XPointer arg )
+{
+	xwayland_ctx_t *ctx = reinterpret_cast<xwayland_ctx_t *>( arg );
+	return ev->type == PropertyNotify &&
+		   ev->xproperty.window == ctx->ourWindow &&
+		   ev->xproperty.atom == ctx->atoms.wm_take_focus;
+}
+
+static Time get_server_time( xwayland_ctx_t *ctx )
+{
+	XChangeProperty( ctx->dpy, ctx->ourWindow, ctx->atoms.wm_take_focus, XA_ATOM, 32,
+					 PropModeReplace, nullptr, 0 );
+	XEvent ev;
+	XIfEvent( ctx->dpy, &ev, match_our_property_notify, reinterpret_cast<XPointer>( ctx ) );
+	return ev.xproperty.time;
+}
+
+static void send_wm_take_focus( xwayland_ctx_t *ctx, steamcompmgr_win_t *w )
+{
+	if ( !w || w->xwayland().a.override_redirect || !w->supportsTakeFocus )
+		return;
+
+	XEvent event = {0};
+	event.xclient.type = ClientMessage;
+	event.xclient.window = w->xwayland().id;
+	event.xclient.message_type = ctx->atoms.wm_protocols;
+	event.xclient.format = 32;
+	event.xclient.data.l[0] = ctx->atoms.wm_take_focus;
+	event.xclient.data.l[1] = get_server_time( ctx );
+	XSendEvent( ctx->dpy, w->xwayland().id, False, NoEventMask, &event );
+}
+
+// How long _NET_ACTIVE_WINDOW stays bounced on ourWindow after refusing to
+// iconify the sole focused window, giving Wine and Chromium/NW.js time to
+// observe the inactive edge before reactivating.
+static constexpr uint64_t k_ulIconicReactivateDelayNs = 50'000'000ull;
+
+static void update_pending_reactivate_timer();
+
+static gamescope::CTimerFunction g_PendingReactivateTimer{ []
+{
+	uint64_t ulNowNs = get_time_in_nanos();
+	gamescope_xwayland_server_t *server = NULL;
+	for ( size_t i = 0; ( server = wlserver_get_xwayland_server( i ) ); i++ )
+	{
+		if ( server->ctx->pendingReactivateWindow == None ||
+			 ulNowNs < server->ctx->pendingReactivateTimeNs )
+			continue;
+
+		Window targetWin = server->ctx->pendingReactivateWindow;
+		server->ctx->pendingReactivateWindow = None;
+		server->ctx->pendingReactivateTimeNs = 0;
+
+		if ( server->ctx->activeWindow == targetWin )
+		{
+			XChangeProperty( server->ctx->dpy, server->ctx->root, server->ctx->atoms.netActiveWindowAtom,
+							 XA_WINDOW, 32, PropModeReplace, (unsigned char *)&targetWin, 1 );
+			send_wm_take_focus( server->ctx.get(), find_win( server->ctx.get(), targetWin, false ) );
+			XFlush( server->ctx->dpy );
+			if ( server->ctx->HasQueuedEvents() )
+			{
+				server->ctx->Dispatch();
+				ulNowNs = get_time_in_nanos();
+			}
+		}
+	}
+
+	update_pending_reactivate_timer();
+}};
+
+static void update_pending_reactivate_timer()
+{
+	uint64_t ulNextNs = UINT64_MAX;
+	gamescope_xwayland_server_t *server = NULL;
+	for ( size_t i = 0; ( server = wlserver_get_xwayland_server( i ) ); i++ )
+	{
+		if ( server->ctx->pendingReactivateWindow != None )
+			ulNextNs = std::min( ulNextNs, server->ctx->pendingReactivateTimeNs );
+	}
+
+	if ( ulNextNs != UINT64_MAX )
+		g_PendingReactivateTimer.ArmTimer( ulNextNs );
+	else
+		g_PendingReactivateTimer.DisarmTimer();
+}
+
+static void clear_pending_reactivate( xwayland_ctx_t *ctx )
+{
+	if ( ctx->pendingReactivateWindow == None )
+		return;
+
+	ctx->pendingReactivateWindow = None;
+	ctx->pendingReactivateTimeNs = 0;
+	update_pending_reactivate_timer();
+}
+
+void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > vecPossibleFocusWindows )
 {
 	xwayland_ctx_t *ctx = this;
+	// Input threads can dirty focus while this pass runs.
+	uint64_t ulFocusSerial = GetFocusSerial();
 
 	steamcompmgr_win_t *inputFocus = NULL;
 
@@ -4815,6 +5136,10 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 			{
 				ctx->focus.notificationWindow = w;
 			}
+
+			// Steam stays a focus candidate while it is an overlay for a toast or the touch keyboard.
+			if ( w == prevFocusWindow && window_is_steam( w ) && w->xwayland().a.map_state == IsViewable )
+				vecPossibleFocusWindows.push_back( w );
 		}
 
 		// The per-ctx pick only serves untagged (legacy) mangoapps.
@@ -4865,11 +5190,18 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 	{
 		if ( prevFocusWindow != ctx->focus.focusWindow )
 		{
+			if ( prevFocusWindow && prevFocusWindow->isIconic )
+			{
+				xwm_log.debugf( "Faking WM_CHANGE_STATE to ICONIC for window 0x%lx", prevFocusWindow->xwayland().id );
+				set_wm_state( ctx, prevFocusWindow, ICCCM_ICONIC_STATE );
+			}
+
 			Window id = ctx->focus.focusWindow->xwayland().id;
 
-			/* Some games (e.g. DOOM Eternal) don't react well to being put back as
-			* iconic, so never do that. Only take them out of iconic. */
-			set_wm_state( ctx, id, ICCCM_NORMAL_STATE );
+			/* Some games (e.g. DOOM Eternal) don't react well to being marked
+			 * iconic on focus loss, so only honor explicit WM_CHANGE_STATE
+			 * requests above and always restore NormalState on focus gain. */
+			set_wm_state( ctx, ctx->focus.focusWindow, ICCCM_NORMAL_STATE );
 
 			gpuvis_trace_printf( "determine_and_apply_focus focus %lu", id );
 
@@ -4880,6 +5212,24 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 				char *display = XDisplayString( ctx->dpy );
 				sprintf( buf,  "xwininfo -d %s -id 0x%lx; xprop -d %s -id 0x%lx; xwininfo -d %s -root -tree", display, id, display, id, display );
 				system( buf );
+			}
+		}
+		else if ( ctx->focus.focusWindow->isIconic )
+		{
+			xwm_log.debugf( "Refusing WM_CHANGE_STATE to ICONIC for sole focus window 0x%lx", ctx->focus.focusWindow->xwayland().id );
+			set_wm_state( ctx, ctx->focus.focusWindow, ICCCM_NORMAL_STATE );
+			if ( ctx->activeWindow == ctx->focus.focusWindow->xwayland().id &&
+				 !ctx->focus.focusWindow->xwayland().a.override_redirect )
+			{
+				// Wine ignores _NET_ACTIVE_WINDOW = None and skips deactivation on
+				// FocusOut while _NET_ACTIVE_WINDOW is supported. Bounce through
+				// ourWindow to force an inactive -> active edge after un-iconify.
+				Window tempWin = ctx->ourWindow;
+				XChangeProperty( ctx->dpy, ctx->root, ctx->atoms.netActiveWindowAtom,
+								 XA_WINDOW, 32, PropModeReplace, (unsigned char *)&tempWin, 1 );
+				ctx->pendingReactivateWindow = ctx->focus.focusWindow->xwayland().id;
+				ctx->pendingReactivateTimeNs = get_time_in_nanos() + k_ulIconicReactivateDelayNs;
+				update_pending_reactivate_timer();
 			}
 		}
 	}
@@ -4957,30 +5307,46 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 	if ( keyboardFocusWindow && ctx->currentKeyboardFocusWindow && find_win( ctx, ctx->currentKeyboardFocusWindow ) == keyboardFocusWin )
 		keyboardFocusWindow = ctx->currentKeyboardFocusWindow;
 
-	if ( ctx->focus.inputFocusWindow != inputFocus ||
-		ctx->focus.inputFocusMode != inputFocus->inputFocusMode ||
-		ctx->currentKeyboardFocusWindow != keyboardFocusWindow )
+	bool bInputFocusChanged = ctx->focus.inputFocusWindow != inputFocus ||
+		ctx->focus.inputFocusMode != inputFocus->inputFocusMode;
+	bool bKeyboardFocusChanged = ctx->currentKeyboardFocusWindow != keyboardFocusWindow;
+
+	if ( bInputFocusChanged || bKeyboardFocusChanged )
 	{
 		if ( debugFocus == true )
 		{
 			xwm_log.debugf( "determine_and_apply_focus inputFocus %lu", inputFocus->xwayland().id );
 		}
 
-		if ( !ctx->focus.overrideWindow || ctx->focus.overrideWindow != keyboardFocusWin )
+		// Only apply X11 keyboard focus when the target window changes, not on inputFocusMode flips.
+		if ( bKeyboardFocusChanged && ( !ctx->focus.overrideWindow || ctx->focus.overrideWindow != keyboardFocusWin ) )
 		{
-			// Retargeting the toplevel would unfocus CEF's browser subwindow.
-			// A subwindow reverts to its parent so it can't strand focus on None.
-			int nRevertMode = keyboardFocusWindow == keyboardFocusWin->xwayland().id ? RevertToNone : RevertToParent;
-			XSetInputFocus(ctx->dpy, keyboardFocusWindow, nRevertMode, CurrentTime);
+			Window realFocus = None;
+			int nRealRevert = 0;
+			XGetInputFocus( ctx->dpy, &realFocus, &nRealRevert );
+
+			// Preserve live focus if it is already inside the target toplevel.
+			if ( find_win( ctx, realFocus ) == keyboardFocusWin )
+			{
+				keyboardFocusWindow = realFocus;
+			}
+			else
+			{
+				XSetInputFocus(ctx->dpy, keyboardFocusWindow, RevertToNone, CurrentTime);
+			}
 
 			// wine >= 10.0 treats _NET_ACTIVE_WINDOW as foreground, so it must track real keyboard focus.
 			Window activeWindow = keyboardFocusWin->xwayland().id;
 			XChangeProperty(ctx->dpy, ctx->root, ctx->atoms.netActiveWindowAtom,
 							XA_WINDOW, 32, PropModeReplace, (unsigned char *)&activeWindow, 1);
+			ctx->activeWindow = activeWindow;
+			clear_pending_reactivate( ctx );
+
+			if ( keyboardFocusWindow == keyboardFocusWin->xwayland().id )
+				send_wm_take_focus( ctx, keyboardFocusWin );
 		}
 
-		if ( ctx->focus.inputFocusWindow != inputFocus ||
-			 ctx->focus.inputFocusMode != inputFocus->inputFocusMode )
+		if ( bInputFocusChanged )
 		{
 			// If the window doesn't want focus when hidden, move it away
 			// as we are going to hide it straight after.
@@ -5009,16 +5375,19 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 	if ( inputFocus == ctx->focus.focusWindow && ctx->focus.overrideWindowMouse )
 		inputFocus = ctx->focus.overrideWindowMouse;
 
-	// X routes input by stacking, and only mapped windows take part. GTK4 keeps
-	// its unmapped popups stacked above their parent, so raising over one of
-	// those just trades ConfigureNotify events with the client forever.
+	// Raising over a click-through window gains nothing and can loop.
+	auto isRouted = []( steamcompmgr_win_t *pWindow )
+	{
+		return pWindow->xwayland().a.map_state == IsViewable && !pWindow->xwayland().bEmptyInput;
+	};
+
 	size_t nWindowCount = 0;
-	steamcompmgr_win_t *pFirstMapped = nullptr;
+	steamcompmgr_win_t *pFirstRouted = nullptr;
 	for ( steamcompmgr_win_t *pWindow = ctx->list; pWindow; pWindow = pWindow->xwayland().next )
 	{
 		++nWindowCount;
-		if ( !pFirstMapped && pWindow->xwayland().a.map_state == IsViewable )
-			pFirstMapped = pWindow;
+		if ( !pFirstRouted && ( pWindow == inputFocus || isRouted( pWindow ) ) )
+			pFirstRouted = pWindow;
 	}
 
 	// Raise the mouse pick together with its menus, preserving the parent menu
@@ -5044,11 +5413,11 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 			return false;
 		};
 
-		bool bNeedsRestack = pFirstMapped != inputFocus;
+		bool bNeedsRestack = pFirstRouted != inputFocus;
 		bool bSeenBase = false;
 		for ( steamcompmgr_win_t *pWindow = ctx->list; !bNeedsRestack && pWindow; pWindow = pWindow->xwayland().next )
 		{
-			if ( pWindow->xwayland().a.map_state != IsViewable || pWindow == inputFocus )
+			if ( !isRouted( pWindow ) || pWindow == inputFocus )
 				continue;
 			if ( pWindow == mouseBaseWindow )
 				bSeenBase = true;
@@ -5070,12 +5439,11 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 			XRestackWindows( ctx->dpy, order.data(), order.size() );
 		}
 	}
-	else if ( pFirstMapped != inputFocus )
+	else if ( pFirstRouted != inputFocus )
 		inputFocus->Raise();
 
-	wlserver_lock();
-	bool bDragging = wlserver.drag_anchor.surface && wlserver.drag_anchor.surface == w->main_surface();
-	wlserver_unlock();
+	bool bDragging = false;
+	wlserver_emit_and_wait( [&] { bDragging = wlserver.drag_anchor.surface && wlserver.drag_anchor.surface == w->main_surface(); } );
 
 	// X confines the pointer to the screen, so clamp the focus window into it
 	// once, per axis, unless a client may still be dragging it. An axis the
@@ -5115,7 +5483,7 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 
 	XFree(children);
 
-	ctx->focus.ulCurrentFocusSerial = GetFocusSerial();
+	ctx->focus.ulCurrentFocusSerial = ulFocusSerial;
 }
 
 wlr_surface *win_surface(steamcompmgr_win_t *window)
@@ -5189,7 +5557,7 @@ steamcompmgr_xdg_determine_and_apply_focus( const std::vector< steamcompmgr_win_
 		if (window->isOverlay)
 			g_steamcompmgr_xdg_focus.overlayWindow = window.get();
 
-		if (window->isExternalOverlay)
+		if (window->isExternalOverlay && window->xdg().surface.mapped)
 			g_steamcompmgr_xdg_focus.externalOverlayWindow = window.get();
 	}
 
@@ -5259,12 +5627,36 @@ DumpFocusInfo()
 	}
 }
 
+static std::vector<steamcompmgr_win_t *>
+layer_overlays_top_down( global_focus_t *pFocus )
+{
+	std::vector<steamcompmgr_win_t *> overlays;
+
+	auto add = [&]( steamcompmgr_win_t *w )
+	{
+		if ( win_is_layer_overlay( w ) && w->xdg().surface.mapped && w->opacity )
+			overlays.push_back( w );
+	};
+	for ( auto iter = pFocus->extraExternalOverlayWindows.rbegin(); iter != pFocus->extraExternalOverlayWindows.rend(); ++iter )
+		add( *iter );
+	add( pFocus->externalOverlayWindow );
+	return overlays;
+}
+
+static bool
+steam_overlay_has_input( const global_focus_t *pFocus )
+{
+	return pFocus->overlayWindow && pFocus->inputFocusWindow == pFocus->overlayWindow;
+}
+
 static void
 determine_and_apply_focus( global_focus_t *pFocus )
 {
 	gamescope_xwayland_server_t *root_server = wlserver_get_xwayland_server(0);
 	xwayland_ctx_t *root_ctx = root_server->ctx.get();
 	global_focus_t previousLocalFocus = *pFocus;
+	// Input threads can dirty focus while this pass runs.
+	uint64_t ulFocusSerial = GetFocusSerial();
 	// Reset the pick, the rest of the focus belongs to the connector.
 	static_cast<focus_t &>( *pFocus ) = focus_t{};
 	pFocus->keyboardFocusWindow = nullptr;
@@ -5303,9 +5695,10 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		if ( focusable_window->type != steamcompmgr_win_type_t::XWAYLAND )
 			continue;
 
-		// Exclude windows that are useless (1x1), skip taskbar + pager or override redirect windows
+		// Exclude windows that are useless (1x1), click-through, skip taskbar + pager or override redirect windows
 		// from the reported focusable windows to Steam.
 		if ( win_is_useless( focusable_window ) ||
+			win_is_click_through( focusable_window ) ||
 			win_skip_and_not_fullscreen( focusable_window ) ||
 			focusable_window->xwayland().a.override_redirect )
 			continue;
@@ -5378,9 +5771,41 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		pFocus->overlayWindow = g_steamcompmgr_xdg_focus.overlayWindow;
 	}
 
-	if ( !pFocus->externalOverlayWindow )
+	// Clients aim an untagged overlay at the app we report as focused.
+	const bool bUseUntaggedOverlays = pFocus == GetCurrentFocus();
+
+	auto isOwnLayerOverlay = [&]( steamcompmgr_win_t *w )
+	{
+		return win_is_layer_overlay( w ) && pFocus->focusWindow && w->pid > 0 && w->pid == pFocus->focusWindow->pid;
+	};
+
+	if ( !pFocus->externalOverlayWindow && bUseUntaggedOverlays && !isOwnLayerOverlay( g_steamcompmgr_xdg_focus.externalOverlayWindow ) )
 	{
 		pFocus->externalOverlayWindow = g_steamcompmgr_xdg_focus.externalOverlayWindow;
+	}
+
+	pFocus->extraExternalOverlayWindows.clear();
+	if ( bUseUntaggedOverlays )
+	{
+		auto addExtraExternalOverlay = [&]( steamcompmgr_win_t *w )
+		{
+			if ( !w->isExternalOverlay || w->uMangoappMsgType != 0 || w == pFocus->externalOverlayWindow )
+				return;
+			// Unmapped windows retain their last commit.
+			if ( w->type == steamcompmgr_win_type_t::XWAYLAND && w->xwayland().a.map_state != IsViewable )
+				return;
+			if ( w->type == steamcompmgr_win_type_t::XDG && !w->xdg().surface.mapped )
+				return;
+			if ( isOwnLayerOverlay( w ) )
+				return;
+			pFocus->extraExternalOverlayWindows.push_back( w );
+		};
+		for ( steamcompmgr_win_t *w = root_ctx->list; w; w = w->xwayland().next )
+			addExtraExternalOverlay( w );
+		for ( const auto &window : g_steamcompmgr_xdg_wins )
+			addExtraExternalOverlay( window.get() );
+		std::sort( pFocus->extraExternalOverlayWindows.begin(), pFocus->extraExternalOverlayWindows.end(),
+			[]( steamcompmgr_win_t *a, steamcompmgr_win_t *b ) { return a->seq < b->seq; } );
 	}
 
 	pick_decoration_windows( pFocus );
@@ -5431,7 +5856,8 @@ determine_and_apply_focus( global_focus_t *pFocus )
 
 	// After the VR forwarder has had its say, since it clears both.
 	if ( pFocus->decorationWindows != previousLocalFocus.decorationWindows ||
-		 pFocus->overrideUnderlayWindows != previousLocalFocus.overrideUnderlayWindows )
+		 pFocus->overrideUnderlayWindows != previousLocalFocus.overrideUnderlayWindows ||
+		 pFocus->extraExternalOverlayWindows != previousLocalFocus.extraExternalOverlayWindows )
 		hasRepaintNonBasePlane = true;
 
 	// Pick cursor from our input focus window
@@ -5468,6 +5894,25 @@ determine_and_apply_focus( global_focus_t *pFocus )
 			: pFocus->focusWindow;
 	}
 
+	// Steam's touch keyboard (mode 2) types into what is beneath it.
+	if ( pFocus == GetCurrentFocus() && ( !steam_overlay_has_input( pFocus ) || pFocus->inputFocusMode == 2 ) )
+	{
+		wlserver_emit_and_wait( [&]
+		{
+			struct wlr_surface *pClicked = wlserver.clicked_overlay;
+			std::vector<steamcompmgr_win_t *> overlays = layer_overlays_top_down( pFocus );
+			auto iter = std::find_if( overlays.begin(), overlays.end(),
+				[]( steamcompmgr_win_t *w ) { return w->xdg().surface.uLayerInputFocusMode == 1; } );
+			if ( iter == overlays.end() && pClicked )
+			{
+				iter = std::find_if( overlays.begin(), overlays.end(),
+					[pClicked]( steamcompmgr_win_t *w ) { return w->xdg().surface.uLayerInputFocusMode == 2 && w->main_surface() == pClicked; } );
+			}
+			if ( iter != overlays.end() )
+				pFocus->keyboardFocusWindow = *iter;
+		} );
+	}
+
 	// TODO(strategy): multi-seat on Wayland side
 	if ( pFocus == GetCurrentFocus() )
 	{
@@ -5477,19 +5922,18 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		if (pFocus->keyboardFocusWindow != previousLocalFocus.keyboardFocusWindow ||
 			pFocus->ulVirtualFocusKey   != s_ulPreviousGlobalFocusKey )
 		{
-			if ( win_surface(pFocus->inputFocusWindow)    != nullptr ||
-				 win_surface(pFocus->keyboardFocusWindow) != nullptr )
+			wlserver_emit_and_wait( [&]
 			{
-				wlserver_lock();
-
 				if ( win_surface(pFocus->keyboardFocusWindow) != nullptr )
 				{
 					wlserver_keyboardfocus( pFocus->keyboardFocusWindow->main_surface() );
 					focus_log.debugf( "Setting keyboard focus to: %s (%x)", pFocus->keyboardFocusWindow->debug_name(), pFocus->keyboardFocusWindow->id() );
 				}
-
-				wlserver_unlock();
-			}
+				else
+				{
+					wlserver_release_layer_keyboard_focus();
+				}
+			} );
 		}
 
 		s_ulPreviousGlobalFocusKey = pFocus->ulVirtualFocusKey;
@@ -5499,6 +5943,23 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	{
 		static gamescope::VirtualConnectorKey_t s_ulPreviousGlobalFocusKey;
 
+		// Surface destruction clears these pointers on the Wayland thread.
+		wlserver_emit_and_wait( [&]
+		{
+			// The Steam overlay paints above layer overlays.
+			std::vector<struct wlr_surface *> pointerOverlays;
+			if ( !steam_overlay_has_input( pFocus ) )
+			{
+				for ( steamcompmgr_win_t *w : layer_overlays_top_down( pFocus ) )
+				{
+					if ( w->main_surface() )
+						pointerOverlays.push_back( w->main_surface() );
+				}
+			}
+			wlserver.steam_overlay_has_input = gamescope::VirtualConnectorIsSingleOutput() && steam_overlay_has_input( pFocus );
+			wlserver_set_pointer_overlays( std::move( pointerOverlays ) );
+		} );
+
 		// Tell wlserver about our keyboard/mouse focus.
 		if ( pFocus->inputFocusWindow   != previousLocalFocus.inputFocusWindow ||
 			pFocus->overrideWindow      != previousLocalFocus.overrideWindow ||
@@ -5506,45 +5967,44 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		{
 			if ( win_surface(pFocus->inputFocusWindow) != nullptr )
 			{
-				wlserver_lock();
-
-				wlserver_clear_dropdowns();
-				if ( win_surface( pFocus->overrideWindow ) != nullptr )
+				wlserver_emit_and_wait( [&]
 				{
-					// Relative to the focus window's origin, matching the cursor's coordinate space.
-					int32_t nBaseX = pFocus->focusWindow ? pFocus->focusWindow->GetGeometry().nX : 0;
-					int32_t nBaseY = pFocus->focusWindow ? pFocus->focusWindow->GetGeometry().nY : 0;
-					wlserver_notify_dropdown( pFocus->overrideWindow->main_surface(),
-											  pFocus->overrideWindow->xwayland().a.x - nBaseX,
-											  pFocus->overrideWindow->xwayland().a.y - nBaseY );
-				}
-
-				if ( gamescope::VirtualConnectorInSteamPerAppState() && pFocus->inputFocusWindow )
-				{
-					if ( pFocus->inputFocusWindow->type == steamcompmgr_win_type_t::XWAYLAND )
+					wlserver_clear_dropdowns();
+					if ( win_surface( pFocus->overrideWindow ) != nullptr )
 					{
-						xwayland_ctx_t *ctx = pFocus->inputFocusWindow->xwayland().ctx;
-						bool bTouchPointerEmulation = gamescope::VirtualConnectorKeyIsNonSteamWindow( pFocus->ulVirtualFocusKey );
+						// Relative to the focus window's origin, matching the cursor's coordinate space.
+						int32_t nBaseX = pFocus->focusWindow ? pFocus->focusWindow->GetGeometry().nX : 0;
+						int32_t nBaseY = pFocus->focusWindow ? pFocus->focusWindow->GetGeometry().nY : 0;
+						wlserver_notify_dropdown( pFocus->overrideWindow->main_surface(),
+												  pFocus->overrideWindow->xwayland().a.x - nBaseX,
+												  pFocus->overrideWindow->xwayland().a.y - nBaseY );
+					}
 
-						if ( !ctx->obTouchPointerEmulation || *ctx->obTouchPointerEmulation != bTouchPointerEmulation )
+					if ( gamescope::VirtualConnectorInSteamPerAppState() && pFocus->inputFocusWindow )
+					{
+						if ( pFocus->inputFocusWindow->type == steamcompmgr_win_type_t::XWAYLAND )
 						{
-							xwm_log.infof( "Changing touch pointer emulation for display %u to %s\n", ctx->xwayland_server->get_index(), bTouchPointerEmulation ? "true" : "false" );
+							xwayland_ctx_t *ctx = pFocus->inputFocusWindow->xwayland().ctx;
+							bool bTouchPointerEmulation = gamescope::VirtualConnectorKeyIsNonSteamWindow( pFocus->ulVirtualFocusKey );
 
-							uint32_t uValue = bTouchPointerEmulation ? 1 : 0;
-							XChangeProperty( ctx->dpy, ctx->root, ctx->atoms.steamosTouchPointerEmulation, XA_CARDINAL, 32, PropModeReplace,
-											(unsigned char *)&uValue, 1 );
-							ctx->obTouchPointerEmulation = bTouchPointerEmulation;
+							if ( !ctx->obTouchPointerEmulation || *ctx->obTouchPointerEmulation != bTouchPointerEmulation )
+							{
+								xwm_log.infof( "Changing touch pointer emulation for display %u to %s\n", ctx->xwayland_server->get_index(), bTouchPointerEmulation ? "true" : "false" );
+
+								uint32_t uValue = bTouchPointerEmulation ? 1 : 0;
+								XChangeProperty( ctx->dpy, ctx->root, ctx->atoms.steamosTouchPointerEmulation, XA_CARDINAL, 32, PropModeReplace,
+												(unsigned char *)&uValue, 1 );
+								ctx->obTouchPointerEmulation = bTouchPointerEmulation;
+							}
 						}
 					}
-				}
 
-				if ( win_surface(pFocus->inputFocusWindow) != nullptr && pFocus->cursor )
-				{
-					wlserver_mousefocus( pFocus->inputFocusWindow->main_surface(), pFocus->cursor->x(), pFocus->cursor->y() );
-					focus_log.debugf( "Setting mouse focus to: %s (%x)", pFocus->inputFocusWindow->debug_name(), pFocus->inputFocusWindow->id() );
-				}
-
-				wlserver_unlock();
+					if ( win_surface(pFocus->inputFocusWindow) != nullptr && pFocus->cursor )
+					{
+						wlserver_mousefocus( pFocus->inputFocusWindow->main_surface(), pFocus->cursor->x(), pFocus->cursor->y() );
+						focus_log.debugf( "Setting mouse focus to: %s (%x)", pFocus->inputFocusWindow->debug_name(), pFocus->inputFocusWindow->id() );
+					}
+				} );
 			}
 
 			// Hide cursor on transitioning between xwaylands
@@ -5562,16 +6022,18 @@ determine_and_apply_focus( global_focus_t *pFocus )
 			// do wlserver_mousefocus and need to update m_x and m_y of the cursor.
 			if ( pFocus->inputFocusWindow->GetFocus()->bResetToCorner )
 			{
-				wlserver_lock();
-				wlserver_mousewarp( pFocus->inputFocusWindow->GetGeometry().nWidth / 2, pFocus->inputFocusWindow->GetGeometry().nHeight / 2, 0, true );
-				wlserver_fake_mouse_pos( pFocus->inputFocusWindow->GetGeometry().nWidth - 1, pFocus->inputFocusWindow->GetGeometry().nHeight - 1 );
-				wlserver_unlock();
+				wlserver_emit_and_wait( [&]
+				{
+					wlserver_mousewarp( pFocus->inputFocusWindow->GetGeometry().nWidth / 2, pFocus->inputFocusWindow->GetGeometry().nHeight / 2, 0, true );
+					wlserver_fake_mouse_pos( pFocus->inputFocusWindow->GetGeometry().nWidth - 1, pFocus->inputFocusWindow->GetGeometry().nHeight - 1 );
+				} );
 			}
 			else if ( pFocus->inputFocusWindow->GetFocus()->bResetToCenter )
 			{
-				wlserver_lock();
-				wlserver_mousewarp( pFocus->inputFocusWindow->GetGeometry().nWidth / 2, pFocus->inputFocusWindow->GetGeometry().nHeight / 2, 0, true );
-				wlserver_unlock();
+				wlserver_emit_and_wait( [&]
+				{
+					wlserver_mousewarp( pFocus->inputFocusWindow->GetGeometry().nWidth / 2, pFocus->inputFocusWindow->GetGeometry().nHeight / 2, 0, true );
+				} );
 			}
 
 			pFocus->inputFocusWindow->GetFocus()->bResetToCorner = false;
@@ -5612,6 +6074,11 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	const char *focused_keyboard_display = root_ctx->xwayland_server->get_nested_display_name();
 	const char *focused_mouse_display = root_ctx->xwayland_server->get_nested_display_name();
 
+	// Steam should keep seeing the app beneath an overlay with the keyboard.
+	steamcompmgr_win_t *pKeyboardWindowForSteam = pFocus->keyboardFocusWindow;
+	if ( win_is_layer_overlay( pKeyboardWindowForSteam ) )
+		pKeyboardWindowForSteam = pFocus->overrideWindow ? pFocus->overrideWindow : pFocus->focusWindow;
+
 	if ( pFocus->focusWindow )
 	{
 		focusedWindow = (unsigned long)pFocus->focusWindow->id();
@@ -5630,9 +6097,9 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		focused_mouse_display = get_win_display_name(pFocus->inputFocusWindow);
 	}
 
-	if ( pFocus->keyboardFocusWindow )
+	if ( pKeyboardWindowForSteam )
 	{
-		focused_keyboard_display = get_win_display_name(pFocus->keyboardFocusWindow);
+		focused_keyboard_display = get_win_display_name( pKeyboardWindowForSteam );
 	}
 
 	if ( pFocus == GetCurrentFocus() )
@@ -5723,15 +6190,16 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	{
 		auto now = get_time_in_milliseconds();
 
-		wlserver_lock();
-		wlserver_touchdown( 0.5, 0.5, 0, now );
-		wlserver_touchup( 0, now + 1 );
-		wlserver_touchframe();
-		wlserver_mousehide();
-		wlserver_unlock();
+		wlserver_emit( [now]
+		{
+			wlserver_touchdown( 0.5, 0.5, 0, now );
+			wlserver_touchup( 0, now + 1 );
+			wlserver_touchframe();
+			wlserver_mousehide();
+		} );
 	}
 
-	pFocus->ulCurrentFocusSerial = GetFocusSerial();
+	pFocus->ulCurrentFocusSerial = ulFocusSerial;
 }
 
 static void
@@ -5885,6 +6353,9 @@ get_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w)
 	for (size_t i = 0; i < nitems; i++) {
 		if (props[i] == ctx->atoms.netWMStateFullscreenAtom) {
 			w->isFullscreen = true;
+		} else if (props[i] == ctx->atoms.netWMStateMaximizedHorzAtom ||
+			   props[i] == ctx->atoms.netWMStateMaximizedVertAtom) {
+			w->isMaximized = true;
 		} else if (props[i] == ctx->atoms.netWMStateSkipTaskbarAtom) {
 			w->skipTaskbar = true;
 		} else if (props[i] == ctx->atoms.netWMStateSkipPagerAtom) {
@@ -5895,6 +6366,27 @@ get_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w)
 	}
 
 	XFree(data);
+}
+
+static void
+get_wm_protocols( xwayland_ctx_t *ctx, steamcompmgr_win_t *w )
+{
+	w->supportsTakeFocus = false;
+
+	Atom *protocols = nullptr;
+	int count = 0;
+	if ( XGetWMProtocols( ctx->dpy, w->xwayland().id, &protocols, &count ) && protocols )
+	{
+		for ( int i = 0; i < count; i++ )
+		{
+			if ( protocols[i] == ctx->atoms.wm_take_focus )
+			{
+				w->supportsTakeFocus = true;
+				break;
+			}
+		}
+		XFree( protocols );
+	}
 }
 
 static void
@@ -5956,6 +6448,11 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 	/* This needs to be here or else we lose transparency messages */
 	XSelectInput(ctx->dpy, id, PropertyChangeMask | SubstructureNotifyMask |
 		LeaveWindowMask | FocusChangeMask);
+	XShapeSelectInput(ctx->dpy, id, ShapeNotifyMask);
+	int nInputRects = 0, nOrdering = 0;
+	if (XRectangle *pInputRects = XShapeGetRectangles(ctx->dpy, id, ShapeInput, &nInputRects, &nOrdering))
+		XFree(pInputRects);
+	w->xwayland().bEmptyInput = nInputRects == 0;
 
 	XFlush(ctx->dpy);
 
@@ -6018,6 +6515,8 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 
 	get_net_wm_state(ctx, w);
 
+	get_wm_protocols(ctx, w);
+
 	XWMHints *wmHints = XGetWMHints( ctx->dpy, w->xwayland().id );
 
 	if ( wmHints != nullptr )
@@ -6040,6 +6539,9 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 
 	get_win_type( ctx, w );
 
+	w->hwndStyle = get_prop( ctx, w->xwayland().id, ctx->atoms.wineHwndStyle, 0, &w->hasHwndStyle );
+	w->hwndStyleEx = get_prop( ctx, w->xwayland().id, ctx->atoms.wineHwndStyleEx, 0, &w->hasHwndStyleEx );
+
 	w->xwayland().damage_sequence = 0;
 	w->xwayland().map_sequence = sequence;
 
@@ -6052,7 +6554,7 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 
 	MakeFocusDirty();
 
-	set_wm_state( ctx, w->xwayland().id, ICCCM_NORMAL_STATE );
+	set_wm_state( ctx, w, ICCCM_NORMAL_STATE );
 }
 
 static void
@@ -6076,8 +6578,14 @@ unmap_win(xwayland_ctx_t *ctx, Window id, bool fade)
 
 	MakeFocusDirty();
 
+	if ( ctx->activeWindow == id )
+		ctx->activeWindow = None;
+
+	if ( ctx->pendingReactivateWindow == id )
+		clear_pending_reactivate( ctx );
+
 	finish_unmap_win(ctx, w);
-	set_wm_state( ctx, w->xwayland().id, ICCCM_WITHDRAWN_STATE );
+	set_wm_state( ctx, w, ICCCM_WITHDRAWN_STATE );
 }
 
 std::string
@@ -6150,6 +6658,9 @@ get_win_pid(xwayland_ctx_t *ctx, Window id)
 static void
 add_win(xwayland_ctx_t *ctx, Window id, Window prev, unsigned long sequence)
 {
+	if ( find_win( ctx, id, false ) )
+		return;
+
 	steamcompmgr_win_t				*new_win = new steamcompmgr_win_t{};
 	steamcompmgr_win_t				**p;
 
@@ -6318,6 +6829,9 @@ restack_win(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, Window new_above)
 static void
 configure_win(xwayland_ctx_t *ctx, XConfigureEvent *ce)
 {
+	if ( ce->send_event )
+		return;
+
 	steamcompmgr_win_t		    *w = find_win(ctx, ce->window);
 
 	if (!w || w->xwayland().id != ce->window)
@@ -6396,36 +6910,86 @@ static void configure_request(xwayland_ctx_t *ctx, XConfigureRequestEvent *confi
 	if ( w && ( configureRequest->value_mask & ( CWX | CWY ) ) && w->xwayland().a.map_state == IsViewable )
 	{
 		// Any window moved during a press may be the drag target, the anchor only applies under the pointer.
-		wlserver_lock();
-		struct wlr_surface *pSurface = w->main_surface();
-		if ( pSurface && wlserver_input_held() )
+		wlserver_emit_and_wait( [&]
 		{
-			// An axis the request leaves out falls back to where the anchor last saw it.
-			bool bTracked = wlserver.drag_anchor.surface == pSurface;
-			int nGrantX = ( configureRequest->value_mask & CWX ) ? changes.x : ( bTracked ? wlserver.drag_anchor.last_x : w->xwayland().a.x );
-			int nGrantY = ( configureRequest->value_mask & CWY ) ? changes.y : ( bTracked ? wlserver.drag_anchor.last_y : w->xwayland().a.y );
+			struct wlr_surface *pSurface = w->main_surface();
+			if ( pSurface && wlserver_input_held() )
+			{
+				// An axis the request leaves out falls back to where the anchor last saw it.
+				bool bTracked = wlserver.drag_anchor.surface == pSurface;
+				int nGrantX = ( configureRequest->value_mask & CWX ) ? changes.x : ( bTracked ? wlserver.drag_anchor.last_x : w->xwayland().a.x );
+				int nGrantY = ( configureRequest->value_mask & CWY ) ? changes.y : ( bTracked ? wlserver.drag_anchor.last_y : w->xwayland().a.y );
 
-			xwm_log.debugf( "drag anchor: win 0x%x moved to %d,%d during a press", w->id(), nGrantX, nGrantY );
-			wlserver_drag_anchor_move( pSurface, nGrantX, nGrantY, w->xwayland().a.x, w->xwayland().a.y );
-			w->placed = false;
-		}
-		else if ( pSurface && pSurface == wlserver.drag_settle_surface )
-		{
-			// A client keeps moving until it sees the release, the budget bounds one that never stops.
-			if ( --wlserver.drag_settle_budget <= 0 )
-				wlserver.drag_settle_surface = nullptr;
+				xwm_log.debugf( "drag anchor: win 0x%x moved to %d,%d during a press", w->id(), nGrantX, nGrantY );
+				wlserver_drag_anchor_move( pSurface, nGrantX, nGrantY, w->xwayland().a.x, w->xwayland().a.y );
+				w->placed = false;
+			}
+			else if ( pSurface && pSurface == wlserver.drag_settle_surface )
+			{
+				// A client keeps moving until it sees the release, the budget bounds one that never stops.
+				if ( --wlserver.drag_settle_budget <= 0 )
+					wlserver.drag_settle_surface = nullptr;
 
-			int nGrantX = ( configureRequest->value_mask & CWX ) ? changes.x : w->xwayland().a.x;
-			int nGrantY = ( configureRequest->value_mask & CWY ) ? changes.y : w->xwayland().a.y;
+				int nGrantX = ( configureRequest->value_mask & CWX ) ? changes.x : w->xwayland().a.x;
+				int nGrantY = ( configureRequest->value_mask & CWY ) ? changes.y : w->xwayland().a.y;
 
-			xwm_log.debugf( "drag anchor: win 0x%x re-asserted %d,%d after its drag", w->id(), nGrantX, nGrantY );
-			w->placed = false;
-			MakeFocusDirty();
-		}
-		wlserver_unlock();
+				xwm_log.debugf( "drag anchor: win 0x%x re-asserted %d,%d after its drag", w->id(), nGrantX, nGrantY );
+				w->placed = false;
+				MakeFocusDirty();
+			}
+		} );
 	}
 
 	XConfigureWindow( ctx->dpy, configureRequest->window, configureRequest->value_mask, &changes );
+
+	if ( w && !w->xwayland().a.override_redirect )
+	{
+		const unsigned long mask = configureRequest->value_mask;
+		bool bSameX = !( mask & CWX ) || changes.x == w->xwayland().a.x;
+		bool bSameY = !( mask & CWY ) || changes.y == w->xwayland().a.y;
+		bool bSameW = !( mask & CWWidth ) || changes.width == w->xwayland().a.width;
+		bool bSameH = !( mask & CWHeight ) || changes.height == w->xwayland().a.height;
+		bool bSameBorder = !( mask & CWBorderWidth ) || changes.border_width == w->xwayland().a.border_width;
+		bool bSameStack = false;
+		if ( !( mask & CWStackMode ) )
+		{
+			bSameStack = true;
+		}
+		else if ( !( mask & CWSibling ) )
+		{
+			bSameStack = ( changes.stack_mode == Above && ctx->list == w ) ||
+						 ( changes.stack_mode == Below && w->xwayland().next == nullptr );
+		}
+		else
+		{
+			if ( changes.stack_mode == Above && w->xwayland().next && w->xwayland().next->xwayland().id == changes.sibling )
+				bSameStack = true;
+			else if ( changes.stack_mode == Below )
+			{
+				steamcompmgr_win_t *sibling = find_win( ctx, changes.sibling, false );
+				if ( sibling && sibling->xwayland().next == w )
+					bSameStack = true;
+			}
+		}
+
+		// ICCCM 4.1.5: X does not emit ConfigureNotify for a no-op ConfigureWindow,
+		// so send a synthetic one or clients like Wine stay stuck waiting on the serial.
+		if ( bSameX && bSameY && bSameW && bSameH && bSameBorder && bSameStack )
+		{
+			XEvent ev = {0};
+			ev.xconfigure.type = ConfigureNotify;
+			ev.xconfigure.event = w->xwayland().id;
+			ev.xconfigure.window = w->xwayland().id;
+			ev.xconfigure.x = w->xwayland().a.x;
+			ev.xconfigure.y = w->xwayland().a.y;
+			ev.xconfigure.width = w->xwayland().a.width;
+			ev.xconfigure.height = w->xwayland().a.height;
+			ev.xconfigure.border_width = w->xwayland().a.border_width;
+			ev.xconfigure.above = w->xwayland().next ? w->xwayland().next->xwayland().id : None;
+			ev.xconfigure.override_redirect = False;
+			XSendEvent( ctx->dpy, w->xwayland().id, False, StructureNotifyMask, &ev );
+		}
+	}
 }
 
 static void circulate_request( xwayland_ctx_t *ctx, XCirculateRequestEvent *circulateRequest )
@@ -6460,9 +7024,7 @@ finish_destroy_win(xwayland_ctx_t *ctx, Window id, bool gone)
                 w->commit_queue.clear();
 			}
 
-			wlserver_lock();
-			wlserver_x11_surface_info_finish( &w->xwayland().surface );
-			wlserver_unlock();
+			wlserver_emit_and_wait( [&] { wlserver_x11_surface_info_finish( &w->xwayland().surface ); } );
 			delete w;
 			break;
 		}
@@ -6488,6 +7050,10 @@ destroy_win(xwayland_ctx_t *ctx, Window id, bool gone, bool fade)
 		ctx->focus.overrideWindowMouse = nullptr;
 	if (ctx->currentKeyboardFocusWindow == id && gone)
 		ctx->currentKeyboardFocusWindow = None;
+	if (ctx->activeWindow == id && gone)
+		ctx->activeWindow = None;
+	if (ctx->pendingReactivateWindow == id && gone)
+		clear_pending_reactivate( ctx );
 
 	for ( auto &iter : g_VirtualConnectorFocuses )
 	{
@@ -6511,6 +7077,7 @@ destroy_win(xwayland_ctx_t *ctx, Window id, bool gone, bool fade)
 			pFocus->fadeWindow = nullptr;
 		std::erase_if(pFocus->overrideUnderlayWindows, [id](steamcompmgr_win_t *w) { return x11_win(w) == id; });
 		std::erase_if(pFocus->decorationWindows, [id](steamcompmgr_win_t *w) { return x11_win(w) == id; });
+		std::erase_if(pFocus->extraExternalOverlayWindows, [id](steamcompmgr_win_t *w) { return x11_win(w) == id; });
 	}
 
 #if HAVE_PIPEWIRE
@@ -6585,47 +7152,44 @@ handle_wl_surface_id(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, uint32_t surfac
 	struct wlr_surface *current_surface = NULL;
 	struct wlr_surface *main_surface = NULL;
 
-	wlserver_lock();
-
-	if ( surfaceID )
+	wlserver_emit_and_wait( [&]
 	{
-		ctx->xwayland_server->set_wl_id( &w->xwayland().surface, surfaceID );
-	}
-	else
-	{
-		ctx->xwayland_server->link_override( &w->xwayland().surface );
-	}
+		if ( surfaceID )
+		{
+			ctx->xwayland_server->set_wl_id( &w->xwayland().surface, surfaceID );
+		}
+		else
+		{
+			ctx->xwayland_server->link_override( &w->xwayland().surface );
+		}
 
-	current_surface = w->xwayland().surface.current_surface();
-	main_surface = w->xwayland().surface.main_surface;
-	if ( current_surface == NULL )
-	{
-		wlserver_unlock();
-		return;
-	}
+		current_surface = w->xwayland().surface.current_surface();
+		main_surface = w->xwayland().surface.main_surface;
+		if ( current_surface == NULL )
+			return;
 
-	global_focus_t *pCurrentFocus = GetCurrentFocus();
-	if ( pCurrentFocus )
-	{
-		// If we already focused on our side and are handling this late,
-		// let wayland know now.
-		if ( w == pCurrentFocus->inputFocusWindow )
-			wlserver_mousefocus( main_surface, INT32_MAX, INT32_MAX );
+		global_focus_t *pCurrentFocus = GetCurrentFocus();
+		if ( pCurrentFocus )
+		{
+			// If we already focused on our side and are handling this late,
+			// let wayland know now.
+			if ( w == pCurrentFocus->inputFocusWindow )
+				wlserver_mousefocus( main_surface, INT32_MAX, INT32_MAX );
 
-		steamcompmgr_win_t *keyboardFocusWindow = pCurrentFocus->inputFocusWindow;
+			steamcompmgr_win_t *keyboardFocusWindow = pCurrentFocus->inputFocusWindow;
 
-		if ( gamescope::VirtualConnectorIsSingleOutput() &&
-		     keyboardFocusWindow && keyboardFocusWindow->inputFocusMode == 2 )
-			keyboardFocusWindow = pCurrentFocus->focusWindow;
+			if ( gamescope::VirtualConnectorIsSingleOutput() &&
+			     keyboardFocusWindow && keyboardFocusWindow->inputFocusMode == 2 )
+				keyboardFocusWindow = pCurrentFocus->focusWindow;
 
-		if ( w == keyboardFocusWindow )
-			wlserver_keyboardfocus( main_surface );
-	}
+			// The focus pass won't hand the keyboard back to an overlay that still holds it.
+			if ( w == keyboardFocusWindow && !win_is_layer_overlay( pCurrentFocus->keyboardFocusWindow ) )
+				wlserver_keyboardfocus( main_surface );
+		}
 
-	// Pull the first buffer out of that window, if needed
-	xwayland_surface_commit( current_surface );
-
-	wlserver_unlock();
+		// Pull the first buffer out of that window, if needed
+		xwayland_surface_commit( current_surface );
+	} );
 }
 
 static void
@@ -6654,11 +7218,23 @@ handle_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, XClientMessageEv
 	bool fullscreenChanged = false;
 	bool skipTaskbarChanged = false;
 	bool skipPagerChanged = false;
+	bool maximizedChanged = false;
+	bool bHandledMaximized = false;
 	for (size_t i = 0; i < 2; i++) {
 		if (props[i] == ctx->atoms.netWMStateFullscreenAtom) {
 			bool wasFullscreen = w->isFullscreen;
 			update_net_wm_state(action, &w->isFullscreen);
 			fullscreenChanged |= w->isFullscreen != wasFullscreen;
+			MakeFocusDirty();
+		} else if (props[i] == ctx->atoms.netWMStateMaximizedHorzAtom ||
+			   props[i] == ctx->atoms.netWMStateMaximizedVertAtom) {
+			// A message may carry both directions, which must only toggle once.
+			if (bHandledMaximized)
+				continue;
+			bHandledMaximized = true;
+			bool wasMaximized = w->isMaximized;
+			update_net_wm_state(action, &w->isMaximized);
+			maximizedChanged |= w->isMaximized != wasMaximized;
 			MakeFocusDirty();
 		} else if (props[i] == ctx->atoms.netWMStateSkipTaskbarAtom) {
 			bool wasSkipTaskbar = w->skipTaskbar;
@@ -6675,10 +7251,10 @@ handle_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, XClientMessageEv
 		}
 	}
 
-	if (fullscreenChanged)
+	if (fullscreenChanged || maximizedChanged)
 		resize_window_to_desired_geometry( ctx, w );
 
-	if (!fullscreenChanged && !skipTaskbarChanged && !skipPagerChanged)
+	if (!fullscreenChanged && !skipTaskbarChanged && !skipPagerChanged && !maximizedChanged)
 		return;
 
 	Atom type;
@@ -6697,11 +7273,19 @@ handle_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, XClientMessageEv
 
 	std::erase_if(atoms, [&](Atom atom) {
 		return atom == ctx->atoms.netWMStateFullscreenAtom ||
+			   atom == ctx->atoms.netWMStateMaximizedHorzAtom ||
+			   atom == ctx->atoms.netWMStateMaximizedVertAtom ||
 			   atom == ctx->atoms.netWMStateSkipTaskbarAtom ||
 			   atom == ctx->atoms.netWMStateSkipPagerAtom;
 	});
 
 	if (w->isFullscreen) atoms.push_back(ctx->atoms.netWMStateFullscreenAtom);
+	if (w->isMaximized) {
+		// We fill the output in both directions, so always advertise both
+		// atoms even when only one was requested.
+		atoms.push_back(ctx->atoms.netWMStateMaximizedHorzAtom);
+		atoms.push_back(ctx->atoms.netWMStateMaximizedVertAtom);
+	}
 	if (w->skipTaskbar) atoms.push_back(ctx->atoms.netWMStateSkipTaskbarAtom);
 	if (w->skipPager) atoms.push_back(ctx->atoms.netWMStateSkipPagerAtom);
 
@@ -6747,8 +7331,18 @@ handle_wm_change_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, XClientMessag
 	long state = ev->data.l[0];
 
 	if (state == ICCCM_ICONIC_STATE) {
-		xwm_log.debugf("Faking WM_CHANGE_STATE to ICONIC for window 0x%lx", w->xwayland().id);
-		set_wm_state( ctx, w->xwayland().id, ICCCM_ICONIC_STATE );
+		if ( w == ctx->focus.focusWindow )
+		{
+			// Defer WM_STATE to DetermineAndApplyFocus so focus selection decides
+			// whether another window can take focus or iconic must be refused.
+			w->isIconic = true;
+			MakeFocusDirty();
+		}
+		else
+		{
+			xwm_log.debugf("Faking WM_CHANGE_STATE to ICONIC for window 0x%lx", w->xwayland().id);
+			set_wm_state( ctx, w, ICCCM_ICONIC_STATE );
+		}
 	} else {
 		xwm_log.debugf("Unhandled WM_CHANGE_STATE to %ld for window 0x%lx", state, w->xwayland().id);
 	}
@@ -6773,6 +7367,11 @@ handle_client_message(xwayland_ctx_t *ctx, XClientMessageEvent *ev)
 		else if ( ev->message_type == ctx->atoms.netActiveWindowAtom )
 		{
 			w->Raise();
+			if ( ctx->activeWindow != None && ctx->pendingReactivateWindow == None )
+			{
+				XChangeProperty( ctx->dpy, ctx->root, ctx->atoms.netActiveWindowAtom,
+								 XA_WINDOW, 32, PropModeReplace, (unsigned char *)&ctx->activeWindow, 1 );
+			}
 		}
 		else if ( ev->message_type == ctx->atoms.netWMStateAtom )
 		{
@@ -6808,7 +7407,7 @@ static void x11_set_selection_owner(xwayland_ctx_t *ctx, std::string contents, G
 	XSetSelectionOwner(ctx->dpy, target, ctx->ourWindow, CurrentTime);
 }
 
-void gamescope_set_selection(std::string contents, GamescopeSelection eSelection)
+static void gamescope_set_x11_selection(std::string contents, GamescopeSelection eSelection)
 {
 	if (eSelection == GAMESCOPE_SELECTION_CLIPBOARD)
 	{
@@ -6827,6 +7426,51 @@ void gamescope_set_selection(std::string contents, GamescopeSelection eSelection
 		if (ctx)
 			x11_set_selection_owner(ctx, contents, eSelection);
 	}
+}
+
+// Text a Wayland client copied that the steamcompmgr thread has yet to apply.
+static std::atomic<std::shared_ptr<std::string>> s_pWaylandSelection;
+
+void gamescope_set_selection(std::string contents, GamescopeSelection eSelection)
+{
+	gamescope_set_x11_selection(contents, eSelection);
+
+	// Offer it to Wayland clients too.
+	if (eSelection == GAMESCOPE_SELECTION_CLIPBOARD)
+		wlserver_set_clipboard(contents);
+}
+
+void gamescope_set_selection_from_wayland(std::shared_ptr<std::string> contents)
+{
+	// Called on the Wayland thread, X11 and the backend are left to the steamcompmgr thread.
+	s_pWaylandSelection = contents;
+	if (contents)
+		nudge_steamcompmgr();
+}
+
+static void apply_wayland_selection()
+{
+	std::shared_ptr<std::string> contents = s_pWaylandSelection.exchange(nullptr);
+	if (!contents)
+		return;
+
+	// The Wayland client already owns the seat selection, only X11 and the host need it.
+	gamescope_set_x11_selection(*contents, GAMESCOPE_SELECTION_CLIPBOARD);
+
+	gamescope_xwayland_server_t *server = NULL;
+	for (int i = 0; (server = wlserver_get_xwayland_server(i)); i++)
+	{
+		xwayland_ctx_t *ctx = server->ctx.get();
+		if (ctx)
+			XFlush(ctx->dpy);
+	}
+
+	gamescope::INestedHints *hints = nullptr;
+	if (auto connector = GetBackend()->GetCurrentConnector())
+		hints = connector->GetNestedHints();
+
+	if (hints)
+		hints->SetSelection(contents, GAMESCOPE_SELECTION_CLIPBOARD);
 }
 
 void gamescope_set_reshade_effect(std::string effect_path)
@@ -6925,6 +7569,8 @@ handle_selection_notify(xwayland_ctx_t *ctx, XSelectionEvent *ev)
 				if ( hints )
 				{
 					hints->SetSelection( szContents, GAMESCOPE_SELECTION_CLIPBOARD );
+					// The host may not echo this back, offer it to Wayland clients ourselves.
+					wlserver_set_clipboard( *szContents );
 				}
 				else
 				{
@@ -6987,6 +7633,8 @@ static constexpr uint64_t k_ulVRRScheduleFudge = 200'000; // 0.2ms
 static void
 steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 {
+	assert( wlserver_is_command_thread() );
+
 	wlr_surface *current_surface = w->current_surface();
 	if ( current_surface && w->unlockedForFrameCallback && w->receivedDoneCommit )
 	{
@@ -6996,7 +7644,6 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 
-		wlr_surface *main_surface = w->main_surface();
 		w->unlockedForFrameCallback = false;
 		w->receivedDoneCommit = false;
 
@@ -7007,8 +7654,7 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		w->last_commit_first_latch_time = bOnSchedule ? ulSchedule : ulNow;
 
 		// Acknowledge commit once.
-		wlserver_lock();
-
+		wlr_surface *main_surface = w->main_surface();
 		if ( main_surface != nullptr )
 		{
 			// Subsurfaces and popups commit independently of their toplevel.
@@ -7032,8 +7678,6 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		{
 			wlserver_send_frame_done(current_surface, &now);
 		}
-
-		wlserver_unlock();
 	}
 }
 
@@ -7384,6 +8028,12 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 			MakeFocusDirty();
 		}
 	}
+	if (ev->atom == ctx->atoms.wm_protocols)
+	{
+		steamcompmgr_win_t *w = find_win(ctx, ev->window);
+		if (w)
+			get_wm_protocols(ctx, w);
+	}
 	if (ev->atom == XA_WM_NAME || ev->atom == ctx->atoms.netWMNameAtom)
 	{
 		steamcompmgr_win_t *w = find_win(ctx, ev->window);
@@ -7489,9 +8139,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 			{
 				bool root_size_identical = server->ctx->root_width == width && server->ctx->root_height == height;
 
-				wlserver_lock();
-				wlserver_set_xwayland_server_mode( server_idx, width, height, g_nOutputRefresh );
-				wlserver_unlock();
+				wlserver_emit_and_wait( [&] { wlserver_set_xwayland_server_mode( server_idx, width, height, g_nOutputRefresh ); } );
 
 				if ( root_size_identical )
 				{
@@ -7701,9 +8349,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 	{
 		std::string sLayout = get_string_prop( ctx, ctx->root, ctx->atoms.gamescopeKeyboardLayout );
 
-		wlserver_lock();
-		wlserver_set_keyboard_layout( sLayout.c_str() );
-		wlserver_unlock();
+		wlserver_emit( [sLayout] { wlserver_set_keyboard_layout( sLayout.c_str() ); } );
 	}
 	if ( ev->atom == ctx->atoms.gamescopeColorLookPQ )
 	{
@@ -7833,23 +8479,24 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 		uint32_t identifier = get_prop(ctx, ctx->root, ctx->atoms.gamescopeCreateXWaylandServer, 0);
 		if (identifier)
 		{
-			wlserver_lock();
-			uint32_t server_id = (uint32_t)wlserver_make_new_xwayland_server();
-			assert(server_id != ~0u);
-			gamescope_xwayland_server_t *server = wlserver_get_xwayland_server(server_id);
-			init_xwayland_ctx(server_id, server);
-			char propertyString[256];
-			snprintf(propertyString, sizeof(propertyString), "%u %u %s", identifier, server_id, server->get_nested_display_name());
-			XTextProperty text_property =
+			wlserver_emit_and_wait( [&]
 			{
-				.value = (unsigned char *)propertyString,
-				.encoding = ctx->atoms.utf8StringAtom,
-				.format = 8,
-				.nitems = strlen(propertyString),
-			};
-			g_SteamCompMgrWaiter.AddWaitable( server->ctx.get() );
-			XSetTextProperty( ctx->dpy, ctx->root, &text_property, ctx->atoms.gamescopeCreateXWaylandServerFeedback );
-			wlserver_unlock();
+				uint32_t server_id = (uint32_t)wlserver_make_new_xwayland_server();
+				assert(server_id != ~0u);
+				gamescope_xwayland_server_t *server = wlserver_get_xwayland_server(server_id);
+				init_xwayland_ctx(server_id, server);
+				char propertyString[256];
+				snprintf(propertyString, sizeof(propertyString), "%u %u %s", identifier, server_id, server->get_nested_display_name());
+				XTextProperty text_property =
+				{
+					.value = (unsigned char *)propertyString,
+					.encoding = ctx->atoms.utf8StringAtom,
+					.format = 8,
+					.nitems = strlen(propertyString),
+				};
+				g_SteamCompMgrWaiter.AddWaitable( server->ctx.get() );
+				XSetTextProperty( ctx->dpy, ctx->root, &text_property, ctx->atoms.gamescopeCreateXWaylandServerFeedback );
+			} );
 		}
 	}
 	if (ev->atom == ctx->atoms.gamescopeDestroyXWaylandServer)
@@ -7904,6 +8551,12 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 						pDecoration->xwayland().ctx == server->ctx.get();
 				});
 
+				std::erase_if(pFocus->extraExternalOverlayWindows, [&](steamcompmgr_win_t *pOverlay)
+				{
+					return pOverlay->type == steamcompmgr_win_type_t::XWAYLAND &&
+						pOverlay->xwayland().ctx == server->ctx.get();
+				});
+
 				if (pFocus->keyboardFocusWindow &&
 					pFocus->keyboardFocusWindow->type == steamcompmgr_win_type_t::XWAYLAND &&
 					pFocus->keyboardFocusWindow->xwayland().ctx == server->ctx.get())
@@ -7937,10 +8590,13 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 			});
 #endif
 
-			wlserver_lock();
-			g_SteamCompMgrWaiter.RemoveWaitable( server->ctx.get() );
-			wlserver_destroy_xwayland_server(server);
-			wlserver_unlock();
+			clear_pending_reactivate( server->ctx.get() );
+
+			wlserver_emit_and_wait( [&]
+			{
+				g_SteamCompMgrWaiter.RemoveWaitable( server->ctx.get() );
+				wlserver_destroy_xwayland_server(server);
+			} );
 
 			MakeFocusDirty();
 		}
@@ -8041,9 +8697,7 @@ steamcompmgr_exit(void)
 
     gamescope::IBackend::Set( nullptr );
 
-    wlserver_lock();
     wlserver_shutdown();
-    wlserver_unlock(false);
 }
 
 [[noreturn]] static int
@@ -8116,6 +8770,8 @@ register_cm(xwayland_ctx_t *ctx)
 	Atom supportedAtoms[] = {
 		XInternAtom(ctx->dpy, "_NET_WM_STATE", false),
 		XInternAtom(ctx->dpy, "_NET_WM_STATE_FULLSCREEN", false),
+		XInternAtom(ctx->dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", false),
+		XInternAtom(ctx->dpy, "_NET_WM_STATE_MAXIMIZED_VERT", false),
 		XInternAtom(ctx->dpy, "_NET_WM_STATE_SKIP_TASKBAR", false),
 		XInternAtom(ctx->dpy, "_NET_WM_STATE_SKIP_PAGER", false),
 		XInternAtom(ctx->dpy, "_NET_ACTIVE_WINDOW", false),
@@ -8125,6 +8781,7 @@ register_cm(xwayland_ctx_t *ctx)
 					XA_ATOM, 32, PropModeAppend, (unsigned char *)supportedAtoms,
 					sizeof(supportedAtoms) / sizeof(supportedAtoms[0]));
 
+	XSelectInput( ctx->dpy, w, PropertyChangeMask );
 	XSetSelectionOwner(ctx->dpy, a, w, 0);
 
 	ctx->ourWindow = w;
@@ -8254,7 +8911,7 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 		// creating noticeable VRR flicker in the process.
 		// TODO: fix this properly for all overlays, including Steam notifications and QAM
 		// HACK: If VRR is active, prevent external overlays, i.e. mangoapp, from repainting the base plane
-		if ( ( w == pFocus->externalOverlayWindow && w->opacity != TRANSLUCENT ) &&
+		if ( ( ( w == pFocus->externalOverlayWindow || gamescope::Algorithm::Contains( pFocus->extraExternalOverlayWindows, w ) ) && w->opacity != TRANSLUCENT ) &&
 		     ( GetBackend()->GetCurrentConnector() && !GetBackend()->GetCurrentConnector()->IsVRRActive() ) )
 		{
 			hasRepaintNonBasePlane = true;
@@ -8407,13 +9064,11 @@ gamescope::ConVar<bool> cv_mangoapp_per_connector{ "mangoapp_per_connector", tru
 // An untagged mangoapp reads the legacy stream, whoever spawned it.
 static bool has_legacy_mangoapp_reader()
 {
-	if ( g_steamcompmgr_xdg_focus.externalOverlayWindow )
-		return true;
-
 	// The pick skips a hidden mangoapp, which needs a frame from this stream to show again.
 	for ( steamcompmgr_win_t *w = wlserver_get_xwayland_server( 0 )->ctx->list; w; w = w->xwayland().next )
 	{
-		if ( w->bHasExternalOverlayProp && w->uMangoappMsgType == 0 )
+		// Other external overlays never read the legacy stream, which would fill the queue every mangoapp shares.
+		if ( w->bHasExternalOverlayProp && w->uMangoappMsgType == 0 && ( w->pid_name.empty() || w->pid_name == "mangoapp" ) )
 			return true;
 	}
 	return false;
@@ -8421,7 +9076,7 @@ static bool has_legacy_mangoapp_reader()
 
 void handle_presented_for_window( steamcompmgr_win_t* w )
 {
-	// wlserver_lock is held.
+	// On the Wayland thread.
 
 	uint64_t next_refresh_time = g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank;
 
@@ -8540,7 +9195,7 @@ static PooledImage_t *GetPooledImage( std::vector<PooledImage_t> &images, size_t
 	if ( !pTimeline )
 		return nullptr;
 
-	gamescope::OwningRc<CVulkanTexture> pTexture = new CVulkanTexture();
+	gamescope::PrivateRc<CVulkanTexture> pTexture = new CVulkanTexture();
 	if ( !pTexture->BInit( uWidth, uHeight, 1, uDrmFormat, imageFlags ) )
 		return nullptr;
 
@@ -8686,11 +9341,12 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	if ( w == nullptr )
 	{
-		wlserver_lock();
-		wlserver_present_timing_discard( reslistentry.present_timing );
-		wlserver_presentation_feedback_discard( reslistentry.presentation_feedbacks );
-		wlr_buffer_unlock( buf );
-		wlserver_unlock();
+		wlserver_emit( [timing = std::move( reslistentry.present_timing ), feedbacks = std::move( reslistentry.presentation_feedbacks ), buf]() mutable
+		{
+			wlserver_present_timing_discard( timing );
+			wlserver_presentation_feedback_discard( feedbacks );
+			wlr_buffer_unlock( buf );
+		} );
 		xwm_log.errorf( "waylandres but no win" );
 		return;
 	}
@@ -8729,11 +9385,12 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	if ( bOnlyCurrentSurface && !for_current_surface )
 	{
-		wlserver_lock();
-		wlserver_present_timing_discard( reslistentry.present_timing );
-		wlserver_presentation_feedback_discard( reslistentry.presentation_feedbacks );
-		wlr_buffer_unlock( buf );
-		wlserver_unlock();
+		wlserver_emit( [timing = std::move( reslistentry.present_timing ), feedbacks = std::move( reslistentry.presentation_feedbacks ), buf]() mutable
+		{
+			wlserver_present_timing_discard( timing );
+			wlserver_presentation_feedback_discard( feedbacks );
+			wlr_buffer_unlock( buf );
+		} );
 		w->receivedDoneCommit = true;
 		return;
 	}
@@ -8747,9 +9404,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	if ( already_exists && !reslistentry.feedback && reslistentry.presentation_feedbacks.empty() && !reslistentry.present_timing.serial )
 	{
-		wlserver_lock();
-		wlr_buffer_unlock( buf );
-		wlserver_unlock();
+		wlserver_emit( [buf] { wlr_buffer_unlock( buf ); } );
 		xwm_log.debugf( "got the same buffer committed twice, ignoring." );
 
 		// If we have a duplicated commit + frame callback, ensure that is signalled.
@@ -8967,9 +9622,9 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 void check_new_xwayland_res(xwayland_ctx_t *ctx)
 {
-	// When importing buffer, we'll potentially need to perform operations with
-	// a wlserver lock (e.g. wlr_buffer_lock). We can't do this with a
-	// wayland_commit_queue lock because that causes deadlocks.
+	// When importing buffer, we'll potentially need to wait on the Wayland
+	// thread (e.g. wlr_buffer_lock). We can't do this with a
+	// wayland_commit_queue lock because that thread takes it to queue commits.
 	std::vector<ResListEntry_t>& tmp_queue = ctx->xwayland_server->retrieve_commits();
 
 	for ( uint32_t i = 0; i < tmp_queue.size(); i++ )
@@ -9004,9 +9659,15 @@ static void check_new_non_toplevel_res()
 
 	std::vector<NonToplevelImport_t> imports;
 
+	// Saves waiting on the Wayland thread every pass.
 	{
-		wlserver_lock();
+		std::lock_guard<std::mutex> lock( wlserver.non_toplevel_commit_lock );
+		if ( wlserver.non_toplevel_commit_queue.empty() )
+			return;
+	}
 
+	wlserver_emit_and_wait( [&]
+	{
 		std::vector<ResListEntry_t> queue = wlserver_non_toplevel_commit_queue();
 		std::vector<NonToplevelCommit_t> &deferred = wlserver_non_toplevel_deferred_commits();
 		imports.reserve( queue.size() );
@@ -9039,9 +9700,7 @@ static void check_new_non_toplevel_res()
 			imports.push_back( NonToplevelImport_t{ commit.buf, commit.pReleasePoint } );
 			deferred.push_back( std::move( commit ) );
 		}
-
-		wlserver_unlock();
-	}
+	} );
 
 	if ( imports.empty() )
 		return;
@@ -9055,11 +9714,11 @@ static void check_new_non_toplevel_res()
 		if ( !s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
 		{
 			struct wlr_dmabuf_attributes dmabuf = {};
-			gamescope::OwningRc<gamescope::IBackendFb> pBackendFb;
+			gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb;
 			if ( wlr_buffer_get_dmabuf( import.buf.get(), &dmabuf ) )
 				pBackendFb = GetBackend()->ImportDmabufToBackend( &dmabuf );
 
-			gamescope::OwningRc<CVulkanTexture> pTex =
+			gamescope::PrivateRc<CVulkanTexture> pTex =
 				vulkan_create_texture_from_wlr_buffer( import.buf.get(), std::move( pBackendFb ) );
 			if ( pTex )
 				s_BufferMemos.MemoizeBuffer( import.buf.get(), std::move( pTex ) );
@@ -9067,7 +9726,7 @@ static void check_new_non_toplevel_res()
 
 		if ( import.pReleasePoint )
 		{
-			if ( gamescope::OwningRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
+			if ( gamescope::PrivateRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
 			{
 				if ( gamescope::IBackendFb *pBackendFb = pTex->GetBackendFb() )
 					pBackendFb->SetReleasePoint( import.pReleasePoint );
@@ -9166,11 +9825,11 @@ void xwayland_ctx_t::Dispatch()
 			}
 			case FocusOut:
 			{
-				steamcompmgr_win_t * w = find_win( ctx, ev.xfocus.window );
+				steamcompmgr_win_t *w = find_win( ctx, ev.xfocus.window );
+				steamcompmgr_win_t *desired = w ? find_win( ctx, ctx->currentKeyboardFocusWindow ) : nullptr;
 
-				// If focus escaped the current desired keyboard focus window, check where it went.
-				// The desired window may be a preserved subwindow, so also match it directly.
-				if ( w && ( ev.xfocus.window == ctx->currentKeyboardFocusWindow || w->xwayland().id == ctx->currentKeyboardFocusWindow ) )
+				// Track FocusOut from any subwindow of the desired toplevel so deeper CEF focus moves stay current.
+				if ( w && w == desired )
 				{
 					Window newKeyboardFocus = None;
 					int nRevertMode = 0;
@@ -9181,10 +9840,11 @@ void xwayland_ctx_t::Dispatch()
 
 					if ( kbw )
 					{
-						if ( kbw == find_win( ctx, ctx->currentKeyboardFocusWindow ) )
+						if ( kbw == desired )
 						{
 							// focus stayed within the same toplevel, keep track of it
 							ctx->currentKeyboardFocusWindow = newKeyboardFocus;
+							bSetFocus = false;
 						}
 						else
 						{
@@ -9267,12 +9927,23 @@ void xwayland_ctx_t::Dispatch()
 				{
 					handle_xfixes_selection_notify(ctx, (XFixesSelectionNotifyEvent *) &ev);
 				}
+				else if (ev.type == ctx->xshape_event + ShapeNotify)
+				{
+					XShapeEvent *pShapeEvent = (XShapeEvent *) &ev;
+					steamcompmgr_win_t *w = pShapeEvent->kind == ShapeInput ? find_win(ctx, pShapeEvent->window, false) : nullptr;
+					bool bEmptyInput = pShapeEvent->shaped && !pShapeEvent->width;
+					if (w && w->xwayland().bEmptyInput != bEmptyInput)
+					{
+						w->xwayland().bEmptyInput = bEmptyInput;
+						MakeFocusDirty();
+					}
+				}
 				break;
 		}
 		XFlush(ctx->dpy);
 	}
 
-	if ( bSetFocus )
+	if ( bSetFocus && ctx->currentKeyboardFocusWindow != None )
 	{
 		// A subwindow reverts to its parent so it can't strand focus on None.
 		bool bToplevel = find_win( ctx, ctx->currentKeyboardFocusWindow, false ) != nullptr;
@@ -9441,6 +10112,8 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 	ctx->atoms.netWMStateFocusedAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE_FOCUSED", false);
 	ctx->atoms.netWMStateSkipTaskbarAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE_SKIP_TASKBAR", false);
 	ctx->atoms.netWMStateSkipPagerAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE_SKIP_PAGER", false);
+	ctx->atoms.netWMStateMaximizedHorzAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", false);
+	ctx->atoms.netWMStateMaximizedVertAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE_MAXIMIZED_VERT", false);
 	ctx->atoms.WLSurfaceIDAtom = XInternAtom(ctx->dpy, "WL_SURFACE_ID", false);
 	ctx->atoms.WMStateAtom = XInternAtom(ctx->dpy, "WM_STATE", false);
 	ctx->atoms.utf8StringAtom = XInternAtom(ctx->dpy, "UTF8_STRING", false);
@@ -9573,6 +10246,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 
 	ctx->atoms.wm_protocols = XInternAtom(ctx->dpy, "WM_PROTOCOLS", false);
 	ctx->atoms.wm_delete_window = XInternAtom(ctx->dpy, "WM_DELETE_WINDOW", false);
+	ctx->atoms.wm_take_focus = XInternAtom(ctx->dpy, "WM_TAKE_FOCUS", false);
 
 	ctx->root_width = DisplayWidth(ctx->dpy, ctx->scr);
 	ctx->root_height = DisplayHeight(ctx->dpy, ctx->scr);
@@ -9800,6 +10474,7 @@ void steamcompmgr_check_xdg(bool vblank, uint64_t vblank_idx)
 				pFocus->overlayWindow = nullptr;
 			if (pFocus->externalOverlayWindow && pFocus->externalOverlayWindow->type == steamcompmgr_win_type_t::XDG)
 				pFocus->externalOverlayWindow = nullptr;
+			std::erase_if(pFocus->extraExternalOverlayWindows, [](steamcompmgr_win_t *w) { return w->type == steamcompmgr_win_type_t::XDG; });
 			if (pFocus->notificationWindow && pFocus->notificationWindow->type == steamcompmgr_win_type_t::XDG)
 				pFocus->notificationWindow = nullptr;
 			if (pFocus->overrideWindow && pFocus->overrideWindow->type == steamcompmgr_win_type_t::XDG)
@@ -9819,35 +10494,9 @@ void steamcompmgr_check_xdg(bool vblank, uint64_t vblank_idx)
 	}
 
 	check_new_non_toplevel_res();
+	check_new_xdg_res();
 
 	handle_done_commits_xdg( vblank, vblank_idx );
-
-	// When we have observed both a complete commit and a VBlank, we should request a new frame.
-	if (vblank)
-	{
-		for ( const auto& xdg_win : g_steamcompmgr_xdg_wins )
-		{
-			steamcompmgr_flush_frame_done(xdg_win.get());
-		}
-
-		wlserver_lock();
-		handle_presented_xdg();
-
-		// The deferred entries own their buffer lock, so dropping them releases it.
-		for ( auto &commit : wlserver_non_toplevel_deferred_commits() )
-		{
-			if ( !commit.presentation_feedbacks.empty() )
-				wlserver_presentation_feedback_presented(
-					commit.presentation_feedbacks,
-					g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank, g_SteamCompMgrAppRefreshCycle,
-					commit.sequence );
-		}
-		wlserver_non_toplevel_deferred_commits().clear();
-
-		wlserver_unlock();
-	}
-
-	check_new_xdg_res();
 }
 
 void update_edid_prop()
@@ -10405,7 +11054,7 @@ steamcompmgr_main(int argc, char **argv)
 				} else if (strcmp(opt_name, "hdr-itm-target-nits") == 0) {
 					g_flHDRItmTargetNits = atof(optarg);
 				} else if (strcmp(opt_name, "framerate-limit") == 0) {
-					g_nSteamCompMgrTargetFPS = atoi(optarg);
+					g_nSteamCompMgrBaseTargetFPS = g_nSteamCompMgrTargetFPS = atoi(optarg);
 				} else if (strcmp(opt_name, "reshade-effect") == 0) {
 					g_reshade_effect = optarg;
 				} else if (strcmp(opt_name, "reshade-technique-idx") == 0) {
@@ -10480,6 +11129,7 @@ steamcompmgr_main(int argc, char **argv)
 
 	g_SteamCompMgrWaiter.AddWaitable( &GetVBlankTimer() );
 	g_SteamCompMgrWaiter.AddWaitable( &g_FPSLimitVRRTimer );
+	g_SteamCompMgrWaiter.AddWaitable( &g_PendingReactivateTimer );
 	GetVBlankTimer().ArmNextVBlank( true );
 	WatchMangoappConfig();
 
@@ -10550,6 +11200,8 @@ steamcompmgr_main(int argc, char **argv)
 		}
 
 		g_SteamCompMgrWaiter.PollEvents();
+
+		apply_wayland_selection();
 
 		bool vblank = false;
 		if ( std::optional<gamescope::VBlankTime> pendingVBlank = GetVBlankTimer().ProcessVBlank() )
@@ -10800,10 +11452,11 @@ steamcompmgr_main(int argc, char **argv)
 			if ( g_nXWaylandCount > 1 )
 			{
 				g_nNestedHeight = ( g_nNestedWidth * g_nOutputHeight ) / g_nOutputWidth;
-				wlserver_lock();
-				// Update only Steam, the root ctx, with the new output size for now
-				wlserver_set_xwayland_server_mode( 0, g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh );
-				wlserver_unlock();
+				wlserver_emit_and_wait( [&]
+				{
+					// Update only Steam, the root ctx, with the new output size for now
+					wlserver_set_xwayland_server_mode( 0, g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh );
+				} );
 			}
 
 			// XXX(JoshA): Remake this. It sucks.
@@ -10935,16 +11588,9 @@ steamcompmgr_main(int argc, char **argv)
 			gamescope_xwayland_server_t *server = NULL;
 			for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
 			{
+				// Import can add ready commits to the done list.
+				check_new_xwayland_res(server->ctx.get());
 				handle_done_commits_xwayland(server->ctx.get(), vblank, vblank_idx);
-
-				// When we have observed both a complete commit and a VBlank, we should request a new frame.
-				if (vblank)
-				{
-					for (steamcompmgr_win_t *w = server->ctx->list; w; w = w->xwayland().next)
-					{
-						steamcompmgr_flush_frame_done(w);
-					}
-				}
 			}
 		}
 
@@ -10985,21 +11631,40 @@ steamcompmgr_main(int argc, char **argv)
 
 		if ( vblank )
 		{
-			wlserver_lock();
-			gamescope_xwayland_server_t *server = NULL;
-			for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
-				handle_presented_xwayland( server->ctx.get() );
-			wlserver_unlock();
+			// One wait a vblank covers every window's frame callbacks and feedback.
+			wlserver_emit_and_wait( [&]
+			{
+				gamescope_xwayland_server_t *server = NULL;
+
+				// When we have observed both a complete commit and a VBlank, we should request a new frame.
+				for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
+				{
+					for (steamcompmgr_win_t *w = server->ctx->list; w; w = w->xwayland().next)
+						steamcompmgr_flush_frame_done(w);
+				}
+
+				for ( const auto& xdg_win : g_steamcompmgr_xdg_wins )
+					steamcompmgr_flush_frame_done(xdg_win.get());
+
+				handle_presented_xdg();
+
+				// The deferred entries own their buffer lock, so dropping them releases it.
+				for ( auto &commit : wlserver_non_toplevel_deferred_commits() )
+				{
+					if ( !commit.presentation_feedbacks.empty() )
+						wlserver_presentation_feedback_presented(
+							commit.presentation_feedbacks,
+							g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank, g_SteamCompMgrAppRefreshCycle,
+							commit.sequence );
+				}
+				wlserver_non_toplevel_deferred_commits().clear();
+
+				for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
+					handle_presented_xwayland( server->ctx.get() );
+			} );
 		}
 
 		//
-
-		{
-			gamescope_xwayland_server_t *server = NULL;
-			for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
-				check_new_xwayland_res(server->ctx.get());
-		}
-
 
 		{
 			GamescopeAppTextureColorspace current_app_colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
@@ -11129,6 +11794,8 @@ steamcompmgr_main(int argc, char **argv)
 			// TODO: Fix properly.
 			const bool bHasOverlay = ( pPaintFocus->overlayWindow && pPaintFocus->overlayWindow->opacity ) ||
 									( pPaintFocus->externalOverlayWindow && pPaintFocus->externalOverlayWindow->opacity ) ||
+									std::any_of( pPaintFocus->extraExternalOverlayWindows.begin(), pPaintFocus->extraExternalOverlayWindows.end(),
+										[]( steamcompmgr_win_t *w ) { return w->opacity != 0; } ) ||
 									( pPaintFocus->overrideWindow  && pPaintFocus->focusWindow && !pPaintFocus->focusWindow->isSteamStreamingClient && pPaintFocus->overrideWindow->opacity );
 
 			// If we are running behind, allow tearing.
@@ -11272,6 +11939,7 @@ steamcompmgr_main(int argc, char **argv)
 		if ( bPainted )
 		{
 			GetBackend()->OnEndFrame();
+			refresh_overlay_pointer_target();
 
 			if ( hasRepaint )
 				s_ulLastContentPaintTime = get_time_in_nanos();
@@ -11317,15 +11985,7 @@ steamcompmgr_main(int argc, char **argv)
 		update_limiter_atoms(root_ctx, false, &flush_root);
 
 		if (GetCurrentFocus() && GetCurrentFocus()->cursor)
-		{
 			GetCurrentFocus()->cursor->checkSuspension();
-
-			if (GetCurrentFocus()->cursor->needs_server_flush())
-			{
-				flush_root = true;
-				GetCurrentFocus()->cursor->inform_flush();
-			}
-		}
 
 		if (flush_root)
 		{

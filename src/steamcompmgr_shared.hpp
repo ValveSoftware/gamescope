@@ -16,7 +16,7 @@ class CVulkanTexture;
 
 struct PooledImage_t
 {
-	gamescope::OwningRc<CVulkanTexture> pTexture;
+	gamescope::PrivateRc<CVulkanTexture> pTexture;
 	// Tracks imported producer fences and completion of writes to this image.
 	std::shared_ptr<gamescope::CTimeline> pReleaseTimeline;
 	uint64_t ulLastPoint = 0ul;
@@ -56,15 +56,28 @@ struct wlserver_xdg_surface_info
 	struct wlr_xdg_surface *xdg_surface = nullptr;
 	struct wlr_layer_surface_v1 *layer_surface = nullptr;
 	steamcompmgr_win_t *win = nullptr;
-	bool bDoneConfigure = false;
+	uint32_t uLayerConfiguredWidth = 0;
+	uint32_t uLayerConfiguredHeight = 0;
 
 	std::atomic<bool> mapped = { false };
+	std::atomic<uint32_t> uLayerInputFocusMode = { 0 };
+	std::atomic<int32_t> nLayerX = { 0 };
+	std::atomic<int32_t> nLayerY = { 0 };
+	std::atomic<int32_t> nSurfaceWidth = { 0 };
+	std::atomic<int32_t> nSurfaceHeight = { 0 };
+	std::atomic<int32_t> nBufferWidth = { 0 };
+	std::atomic<int32_t> nBufferHeight = { 0 };
 
 	struct wl_list link;
 
 	struct wl_listener map;
 	struct wl_listener unmap;
 	struct wl_listener destroy;
+
+	bool bToplevelListeners = false;
+	struct wl_listener request_maximize;
+	struct wl_listener request_fullscreen;
+	struct wl_listener toplevel_destroy;
 };
 
 
@@ -85,6 +98,7 @@ struct steamcompmgr_xwayland_win_t
 	unsigned long	damage_sequence;
 
 	Window transientFor;
+	bool bEmptyInput;
 
 	struct wlserver_x11_surface_info surface;
 
@@ -96,7 +110,6 @@ struct steamcompmgr_xdg_win_t
 	uint32_t id;
 
 	struct wlserver_xdg_surface_info surface;
-	struct wlr_box geometry;
 };
 
 struct Rect
@@ -149,8 +162,13 @@ struct steamcompmgr_win_t {
 	bool sizeHintsSpecified = false;
 	bool skipTaskbar = false; 
 	bool skipPager = false;
+	bool isMaximized = false;
+	bool isIconic = false;
+	bool supportsTakeFocus = false;
 	unsigned int requestedWidth = 0;
 	unsigned int requestedHeight = 0;
+	unsigned int restoreWidth = 0;
+	unsigned int restoreHeight = 0;
 	bool is_dialog = false;
 	bool maybe_a_dropdown = false;
 	bool outdatedInteractiveFocus = false;
@@ -219,7 +237,8 @@ struct steamcompmgr_win_t {
 		if (type == steamcompmgr_win_type_t::XWAYLAND)
 			return Rect{ xwayland().a.x, xwayland().a.y, xwayland().a.width, xwayland().a.height };
 		else if (type == steamcompmgr_win_type_t::XDG)
-			return Rect{ xdg().geometry.x, xdg().geometry.y, xdg().geometry.width, xdg().geometry.height };
+			// Pointer coordinates are surface-local.
+			return Rect{ 0, 0, xdg().surface.nSurfaceWidth, xdg().surface.nSurfaceHeight };
 		else
 			return Rect{};
 	}

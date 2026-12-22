@@ -10,7 +10,7 @@ namespace gamescope
     // CBufferMemo
     /////////////////
 
-    CBufferMemo::CBufferMemo( CBufferMemoizer *pMemoizer, wlr_buffer *pBuffer, OwningRc<CVulkanTexture> pTexture )
+    CBufferMemo::CBufferMemo( CBufferMemoizer *pMemoizer, wlr_buffer *pBuffer, PrivateRc<CVulkanTexture> pTexture )
         : m_pMemoizer{ pMemoizer }
         , m_pBuffer{ pBuffer }
         , m_pVulkanTexture{ std::move( pTexture ) }
@@ -24,9 +24,7 @@ namespace gamescope
 
     void CBufferMemo::Finalize()
     {
-        wlserver_lock();
-	    wl_signal_add( &m_pBuffer->events.destroy, &m_DeleteListener );
-	    wlserver_unlock();
+        wlserver_emit_and_wait( [&] { wl_signal_add( &m_pBuffer->events.destroy, &m_DeleteListener ); } );
     }
 
     void CBufferMemo::OnBufferDestroyed( void *pUserData )
@@ -42,7 +40,7 @@ namespace gamescope
     // CBufferMemoizer
     ///////////////////
 
-    OwningRc<CVulkanTexture> CBufferMemoizer::LookupVulkanTexture( wlr_buffer *pBuffer ) const
+    PrivateRc<CVulkanTexture> CBufferMemoizer::LookupVulkanTexture( wlr_buffer *pBuffer ) const
     {
         std::scoped_lock lock{ m_mutBufferMemos };
         auto iter = m_BufferMemos.find( pBuffer );
@@ -52,15 +50,15 @@ namespace gamescope
         return iter->second.GetVulkanTexture();
     }
 
-    void CBufferMemoizer::MemoizeBuffer( wlr_buffer *pBuffer, OwningRc<CVulkanTexture> pTexture )
+    void CBufferMemoizer::MemoizeBuffer( wlr_buffer *pBuffer, PrivateRc<CVulkanTexture> pTexture )
     {
         memo_log.debugf( "Memoizing new buffer: wlr_buffer %p -> texture: %p", pBuffer, pTexture.get() );
 
         // Can't hold m_mutBufferMemos while we finalize link from pMemo to buffer
-        // as we can't have wlserver_lock held otherwise we can deadlock when
-        // adding the wl_signal.
+        // as the Wayland thread takes it when the buffer is destroyed, and we
+        // wait on that thread to add the wl_signal.
         //
-        // This is fine as the lookups only happen on one thread, that calls this
+        // This is fine as the lookups only happen on one thread at a time, that calls this
         // or LookupVulkanTexture.
         CBufferMemo *pMemo = nullptr;
         {

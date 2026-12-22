@@ -13,7 +13,7 @@ dep_xi = dependency('xi')
 drm_dep = dependency('libdrm', version: '>= 2.4.113', required: get_option('drm_backend'))
 eis_dep = dependency('libeis-1.0', required : get_option('input_emulation'))
 
-wayland_server = dependency('wayland-server', version: '>=1.21')
+wayland_server = dependency('wayland-server', version: '>=1.23')
 xkbcommon = dependency('xkbcommon')
 thread_dep = dependency('threads')
 cap_dep = dependency('libcap', required: get_option('rt_cap'))
@@ -28,7 +28,16 @@ wlroots_dep = dependency(
   'wlroots-0.20',
   version: ['>= 0.20.0', '< 0.21.0'],
   fallback: 'wlroots',
-  default_options: ['default_library=static', 'examples=false', 'xwayland=enabled', 'backends=libinput', 'renderers=[]', 'allocators=[]', 'session=enabled'],
+  default_options: [
+    'default_library=static',
+    'examples=false',
+    'xwayland=enabled',
+    'backends=libinput',
+    'renderers=[]',
+    'allocators=[]',
+    'session=enabled',
+    'werror=false',
+  ],
 )
 
 displayinfo_dep = dependency(
@@ -129,6 +138,22 @@ src = [
   'LibInputHandler.cpp',
 ]
 
+# Lilypad's sources are copied as they are, and count on its precompiled header.
+lilypad_cpp_args = ['-DLILYPAD_MINIMAL']
+# Set per target, as a changed project default never reaches a configured build directory.
+lilypad_cpp_std = ['cpp_std=c++23']
+lib_lilypad = static_library(
+  'lilypad',
+  ['Lilypad/Core/Convar.cpp', 'Lilypad/Core/Log.cpp'],
+  cpp_args: lilypad_cpp_args + ['-include', 'Lilypad/Core/Pch.h'],
+  override_options: lilypad_cpp_std,
+)
+lilypad_dep = declare_dependency(
+  link_whole: lib_lilypad,
+  compile_args: lilypad_cpp_args,
+  include_directories: include_directories('.'),
+)
+
 luajit_dep = dependency( 'luajit' )
 libinput_dep = dependency('libinput', required: true)
 
@@ -209,9 +234,11 @@ gamescope_version = configure_file(
       vulkan_dep, liftoff_dep, dep_xtst, dep_xmu, cap_dep, epoll_dep, pipewire_dep, librt_dep,
       stb_dep, displayinfo_dep, openvr_dep, dep_xcursor, avif_dep, dep_xi,
       libdecor_dep, eis_dep, luajit_dep, libinput_dep, pixman_dep, udev_dep, systemd_dep,
+      lilypad_dep,
     ],
     install: true,
     cpp_args: gamescope_cpp_args,
+    override_options: lilypad_cpp_std,
   )
 
 gamescope_core_src = [
