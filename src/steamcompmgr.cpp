@@ -6940,55 +6940,74 @@ static void configure_request(xwayland_ctx_t *ctx, XConfigureRequestEvent *confi
 		} );
 	}
 
-	XConfigureWindow( ctx->dpy, configureRequest->window, configureRequest->value_mask, &changes );
-
-	if ( w && !w->xwayland().a.override_redirect )
+	// Cached geometry and stacking lag behind in-flight resizes and restacks.
+	XWindowAttributes curAttr{};
+	bool bSendSynthetic = false;
+	Window aboveWindow = None;
+	if ( w &&
+		XGetWindowAttributes( ctx->dpy, configureRequest->window, &curAttr ) &&
+		!curAttr.override_redirect )
 	{
 		const unsigned long mask = configureRequest->value_mask;
-		bool bSameX = !( mask & CWX ) || changes.x == w->xwayland().a.x;
-		bool bSameY = !( mask & CWY ) || changes.y == w->xwayland().a.y;
-		bool bSameW = !( mask & CWWidth ) || changes.width == w->xwayland().a.width;
-		bool bSameH = !( mask & CWHeight ) || changes.height == w->xwayland().a.height;
-		bool bSameBorder = !( mask & CWBorderWidth ) || changes.border_width == w->xwayland().a.border_width;
-		bool bSameStack = false;
-		if ( !( mask & CWStackMode ) )
+		bool bSameX = !( mask & CWX ) || changes.x == curAttr.x;
+		bool bSameY = !( mask & CWY ) || changes.y == curAttr.y;
+		bool bSameW = !( mask & CWWidth ) || changes.width == curAttr.width;
+		bool bSameH = !( mask & CWHeight ) || changes.height == curAttr.height;
+		bool bSameBorder = !( mask & CWBorderWidth ) || changes.border_width == curAttr.border_width;
+
+		if ( bSameX && bSameY && bSameW && bSameH && bSameBorder )
 		{
-			bSameStack = true;
-		}
-		else if ( !( mask & CWSibling ) )
-		{
-			bSameStack = ( changes.stack_mode == Above && ctx->list == w ) ||
-						 ( changes.stack_mode == Below && w->xwayland().next == nullptr );
-		}
-		else
-		{
-			if ( changes.stack_mode == Above && w->xwayland().next && w->xwayland().next->xwayland().id == changes.sibling )
-				bSameStack = true;
-			else if ( changes.stack_mode == Below )
+			Window rootRet = None, parentRet = None;
+			Window *children = nullptr;
+			unsigned int nchildren = 0;
+			if ( XQueryTree( ctx->dpy, ctx->root, &rootRet, &parentRet, &children, &nchildren ) && children )
 			{
-				steamcompmgr_win_t *sibling = find_win( ctx, changes.sibling, false );
-				if ( sibling && sibling->xwayland().next == w )
-					bSameStack = true;
+				for ( unsigned int i = 0; i < nchildren; i++ )
+				{
+					if ( children[i] != configureRequest->window )
+						continue;
+
+					// Children are listed bottom to top, and above names the window just below.
+					aboveWindow = i > 0 ? children[i - 1] : None;
+					if ( !( mask & CWStackMode ) )
+					{
+						bSendSynthetic = true;
+					}
+					else if ( !( mask & CWSibling ) )
+					{
+						bSendSynthetic = ( changes.stack_mode == Above && i == nchildren - 1 ) ||
+							( changes.stack_mode == Below && i == 0 );
+					}
+					else
+					{
+						bSendSynthetic = ( changes.stack_mode == Above && i > 0 && children[i - 1] == changes.sibling ) ||
+							( changes.stack_mode == Below && i + 1 < nchildren && children[i + 1] == changes.sibling );
+					}
+					break;
+				}
+				XFree( children );
 			}
 		}
+	}
 
-		// ICCCM 4.1.5: X does not emit ConfigureNotify for a no-op ConfigureWindow,
-		// so send a synthetic one or clients like Wine stay stuck waiting on the serial.
-		if ( bSameX && bSameY && bSameW && bSameH && bSameBorder && bSameStack )
-		{
-			XEvent ev = {0};
-			ev.xconfigure.type = ConfigureNotify;
-			ev.xconfigure.event = w->xwayland().id;
-			ev.xconfigure.window = w->xwayland().id;
-			ev.xconfigure.x = w->xwayland().a.x;
-			ev.xconfigure.y = w->xwayland().a.y;
-			ev.xconfigure.width = w->xwayland().a.width;
-			ev.xconfigure.height = w->xwayland().a.height;
-			ev.xconfigure.border_width = w->xwayland().a.border_width;
-			ev.xconfigure.above = w->xwayland().next ? w->xwayland().next->xwayland().id : None;
-			ev.xconfigure.override_redirect = False;
-			XSendEvent( ctx->dpy, w->xwayland().id, False, StructureNotifyMask, &ev );
-		}
+	XConfigureWindow( ctx->dpy, configureRequest->window, configureRequest->value_mask, &changes );
+
+	// ICCCM 4.1.5: X does not emit ConfigureNotify for a no-op ConfigureWindow,
+	// so send a synthetic one or clients like Wine stay stuck waiting on the serial.
+	if ( bSendSynthetic )
+	{
+		XEvent ev = {0};
+		ev.xconfigure.type = ConfigureNotify;
+		ev.xconfigure.event = configureRequest->window;
+		ev.xconfigure.window = configureRequest->window;
+		ev.xconfigure.x = curAttr.x;
+		ev.xconfigure.y = curAttr.y;
+		ev.xconfigure.width = curAttr.width;
+		ev.xconfigure.height = curAttr.height;
+		ev.xconfigure.border_width = curAttr.border_width;
+		ev.xconfigure.above = aboveWindow;
+		ev.xconfigure.override_redirect = False;
+		XSendEvent( ctx->dpy, configureRequest->window, False, StructureNotifyMask, &ev );
 	}
 }
 
