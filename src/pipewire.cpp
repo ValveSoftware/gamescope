@@ -25,6 +25,8 @@ static int nudgePipe[2] = { -1, -1 };
 static std::atomic<struct pipewire_buffer *> out_buffer;
 // Pending buffer for steamcompmgr → PipeWire
 static std::atomic<struct pipewire_buffer *> in_buffer;
+// Set by steamcompmgr when it found no buffer to copy into.
+static std::atomic<bool> out_buffer_wanted;
 
 // Requested capture size
 static uint32_t s_nRequestedWidth;
@@ -266,6 +268,13 @@ static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *bu
 		break;
 	default:
 		assert(false); // unreachable
+	}
+}
+
+static void refill_out_buffer(struct pipewire_state *state)
+{
+	if (state->streaming && out_buffer.load() == nullptr) {
+		request_buffer(state);
 	}
 }
 
@@ -595,9 +604,14 @@ static void stream_handle_remove_buffer(void *data, struct pw_buffer *pw_buffer)
 {
 	struct pipewire_buffer *buffer = (struct pipewire_buffer *) pw_buffer->user_data;
 
+	// Decide who owns the buffer before clearing buffer->buffer: once it's
+	// null, steamcompmgr may destroy a buffer it holds.
+	struct pipewire_buffer *expected = buffer;
+	bool owned = out_buffer.compare_exchange_strong(expected, nullptr) || !buffer->copying;
+
 	buffer->buffer = nullptr;
 
-	if (!buffer->copying) {
+	if (owned) {
 		destroy_buffer(buffer);
 	}
 }
@@ -633,6 +647,7 @@ static void run_pipewire(struct pipewire_state *state)
 	};
 
 	while (state->running) {
+		bool iterated = false;
 		int ret = poll(pollfds, EVENT_COUNT, -1);
 		if (ret < 0) {
 			pwr_log.errorf_errno("poll failed");
@@ -654,10 +669,17 @@ static void run_pipewire(struct pipewire_state *state)
 				pwr_log.errorf("pw_loop_iterate failed");
 				break;
 			}
+			iterated = true;
 		}
 
 		if (pollfds[EVENT_NUDGE].revents & POLLIN) {
 			dispatch_nudge(state, nudgePipe[0]);
+		}
+
+		// Refill after PipeWire events (a buffer may have come back) or when
+		// steamcompmgr asked for one, not right after queueing a buffer.
+		if (state->running && (iterated || out_buffer_wanted.exchange(false))) {
+			refill_out_buffer(state);
 		}
 	}
 
@@ -762,11 +784,13 @@ bool pipewire_is_streaming()
 
 struct pipewire_buffer *dequeue_pipewire_buffer(void)
 {
-	struct pipewire_state *state = &pipewire_state;
-	if (state->streaming) {
-		request_buffer(state);
+	// Only the PipeWire thread calls pw_stream_*; it dequeues in refill_out_buffer.
+	struct pipewire_buffer *buffer = out_buffer.exchange(nullptr);
+	if (buffer == nullptr) {
+		out_buffer_wanted = true;
+		nudge_pipewire();
 	}
-	return out_buffer.exchange(nullptr);
+	return buffer;
 }
 
 void push_pipewire_buffer(struct pipewire_buffer *buffer)
