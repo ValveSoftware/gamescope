@@ -11,7 +11,7 @@
 #include "Utils/Defer.h"
 
 // Handles libinput in contexts where we don't have a session
-// and can't use the wlroots libinput stuff.
+// and can't use the session libinput backend.
 //
 // eg. in VR where we want global access to the m + kb
 // without doing any seat dance.

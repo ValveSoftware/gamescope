@@ -79,6 +79,24 @@ foreach xml : protocols
 		swapchain_client_src = [code, client_header]
 	elif name == 'gamescope-limiter'
 		limiter_client_src = [code, client_header]
+	elif name == 'linux-dmabuf-v1'
+		dmabuf_server_header = server_header
+		dmabuf_client_src = [code, client_header]
+	elif name == 'presentation-time'
+		presentation_server_header = server_header
+		presentation_client_src = [code, client_header]
+	elif name == 'pointer-constraints-unstable-v1'
+		pointer_constraints_server_header = server_header
+		pointer_constraints_client_src = [code, client_header]
+	elif name == 'relative-pointer-unstable-v1'
+		relative_pointer_server_header = server_header
+		relative_pointer_client_src = [code, client_header]
+	elif name == 'xdg-shell'
+		xdg_shell_server_header = server_header
+		xdg_shell_client_src = [code, client_header]
+	elif name == 'wlr-layer-shell-unstable-v1'
+		layer_shell_server_header = server_header
+		layer_shell_client_src = [code, client_header]
 	endif
 	protocols_server_src += [code, server_header]
 	protocols_client_src += [code, client_header]

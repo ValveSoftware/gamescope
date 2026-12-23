@@ -1,4 +1,5 @@
 #include <Lilypad/Core/Pch.h>
+#include <Lilypad/Wayland/Core/wl_surface.h>
 #include <Lilypad/Wayland/Utils/WaylandProtocol.h>
 #include "WaylandDecls.h"
 #include "WaylandServerLegacy.h"
@@ -139,8 +140,8 @@ namespace gamescope::WaylandServer
 
 		void GetSurface( uint32_t uId, wl_resource *pSurfaceResource )
 		{
-			struct wlr_surface *pWlrSurface = wlr_surface_from_resource( pSurfaceResource );
-			struct wlserver_wl_surface_info *pWlSurfaceInfo = get_wl_surface_info( pWlrSurface );
+			lilypad::WlSurface *pSurface = lilypad::WlSurface::TryFromResource( pSurfaceResource );
+			struct wlserver_wl_surface_info *pWlSurfaceInfo = get_wl_surface_info( pSurface );
 			if ( !pWlSurfaceInfo )
 			{
 				wl_client_post_implementation_error( GetClient(), "No wl_surface" );

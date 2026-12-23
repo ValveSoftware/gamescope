@@ -29,6 +29,11 @@
  *   says above. Not that I can really do anything about it
  */
 
+#include "Script/Script.h"
+#include <Lilypad/Wayland/Core/wl_subcompositor.h>
+#include <Lilypad/Wayland/WP/zwp_pointer_constraints_v1.h>
+#include <Lilypad/Wayland/XDG/xdg_shell.h>
+
 #include "backend.h"
 #include "gamescope_shared.h"
 #include "xwayland_ctx.hpp"
@@ -92,7 +97,6 @@
 #include "edid.h"
 #include "hdmi.h"
 #include "convar.h"
-#include "Script/Script.h"
 #include "refresh_rate.h"
 #include "commit.h"
 #include "reshade_effect_manager.hpp"
@@ -101,12 +105,6 @@
 #include "Utils/Process.h"
 #include "Utils/PresentTiming.h"
 #include "Utils/CommitQueue.h"
-
-#include "wlr_begin.hpp"
-#include "wlr/types/wlr_pointer_constraints_v1.h"
-#include "wlr/types/wlr_subcompositor.h"
-#include "wlr/types/wlr_xdg_shell.h"
-#include "wlr_end.hpp"
 
 #if HAVE_AVIF
 #include "avif/avif.h"
@@ -1816,7 +1814,7 @@ find_win(xwayland_ctx_t *ctx, Window id, bool find_children = true)
 	return find_win(ctx, parent);
 }
 
-static steamcompmgr_win_t * find_win( xwayland_ctx_t *ctx, struct wlr_surface *surf )
+static steamcompmgr_win_t * find_win( xwayland_ctx_t *ctx, lilypad::WlSurface *surf )
 {
 	steamcompmgr_win_t	*w = nullptr;
 
@@ -1834,12 +1832,19 @@ static steamcompmgr_win_t * find_win( xwayland_ctx_t *ctx, struct wlr_surface *s
 
 static gamescope::CBufferMemoizer s_BufferMemos;
 
+static bool buffer_get_dmabuf( lilypad::WlBuffer *buf, struct wlr_dmabuf_attributes *dmabuf )
+{
+	if ( !buf || !buf->TextureRef().IsDmabuf() )
+		return false;
+	return vulkan_dmabuf_from_lilypad( buf->TextureRef().Get<lilypad::DmabufAttributes>(), *dmabuf );
+}
+
 // This really needs cleanup, this function is so silly...
 static gamescope::Rc<commit_t>
 import_commit (
 	steamcompmgr_win_t *w,
-	struct wlr_surface *surf,
-	struct wlr_buffer *buf,
+	lilypad::WlSurface *surf,
+	lilypad::Rc<lilypad::WlBuffer> buf,
 	bool async,
 	std::shared_ptr<wlserver_vk_swapchain_feedback> swapchain_feedback,
 	std::vector<wlserver_presentation_feedback_ref> presentation_feedbacks,
@@ -1867,7 +1872,7 @@ import_commit (
 		commit->fifo = false;
 	}
 
-	if ( gamescope::PrivateRc<CVulkanTexture> pTexture = s_BufferMemos.LookupVulkanTexture( buf ) )
+	if ( gamescope::PrivateRc<CVulkanTexture> pTexture = s_BufferMemos.LookupVulkanTexture( buf.get() ) )
 	{
 		// Going from PrivateRc -> Rc now.
 		commit->vulkanTex = pTexture;
@@ -1876,12 +1881,12 @@ import_commit (
 
 	struct wlr_dmabuf_attributes dmabuf = {0};
 	gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb;
-	if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
+	if ( buffer_get_dmabuf( buf.get(), &dmabuf ) )
 	{
 		pBackendFb = GetBackend()->ImportDmabufToBackend( &dmabuf );
 	}
 
-	gamescope::PrivateRc<CVulkanTexture> pOwnedTexture = vulkan_create_texture_from_wlr_buffer( buf, std::move( pBackendFb ) );
+	gamescope::PrivateRc<CVulkanTexture> pOwnedTexture = vulkan_create_texture_from_lilypad_buffer( buf.get(), std::move( pBackendFb ) );
 
 	if ( pOwnedTexture == nullptr ) {
 		// Failed to create Vulkan texture from Wayland buffer for some reason.
@@ -1890,7 +1895,7 @@ import_commit (
 
 	commit->vulkanTex = pOwnedTexture;
 
-	s_BufferMemos.MemoizeBuffer( buf, std::move( pOwnedTexture ) );
+	s_BufferMemos.MemoizeBuffer( buf.get(), std::move( pOwnedTexture ) );
 
 	return commit;
 }
@@ -2045,12 +2050,12 @@ void MouseCursor::UpdatePosition()
 {
 	wlserver_emit_and_wait( [&]
 	{
-		struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+		lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
 		m_bConstrained = !!pConstraint;
-		if ( pConstraint && pConstraint->current.cursor_hint.enabled )
+		if ( pConstraint && pConstraint->GetCurrent().cursorHint.enabled )
 		{
-			m_x = pConstraint->current.cursor_hint.x;
-			m_y = pConstraint->current.cursor_hint.y;
+			m_x = pConstraint->GetCurrent().cursorHint.x;
+			m_y = pConstraint->GetCurrent().cursorHint.y;
 		}
 		else
 		{
@@ -2777,17 +2782,20 @@ static WindowTransform_t compute_window_transform( const gamescope::Rc<commit_t>
 	return transform;
 }
 
-static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
+static void paint_surface_layer( lilypad::WlSurface *surface, int x, int y,
 	FrameInfo_t::Layer_t *parentLayer, uint32_t zPos, struct FrameInfo_t *frameInfo )
 {
 	if ( frameInfo->layers.count() >= k_nMaxLayers - frameInfo->nReservedLayers )
 		return;
 
-	VulkanWlrTexture_t *tex = (VulkanWlrTexture_t *)wlr_surface_get_texture( surface );
-	if ( !tex || !tex->buf )
+	if ( !surface || !surface->HasBuffer() )
 		return;
 
-	gamescope::PrivateRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( tex->buf );
+	lilypad::Rc<lilypad::WlBuffer> pBuf = surface->GetCurrent().buffer;
+	if ( !pBuf )
+		return;
+
+	gamescope::PrivateRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( pBuf.get() );
 	if ( !pTex )
 		return;
 
@@ -2826,40 +2834,30 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 		layer->ctm = s_scRGB709To2020Matrix;
 }
 
-static void paint_subsurface_tree( struct wlr_subsurface *sub,
+static void paint_subsurface_tree( lilypad::WlSubsurface *sub,
 	int parentX, int parentY,
 	FrameInfo_t::Layer_t *parentLayer, uint32_t zPos,
 	struct FrameInfo_t *frameInfo, int depth )
 {
-	if ( !sub || !sub->surface->mapped )
+	if ( !sub || !sub->IsLinked() )
+		return;
+
+	lilypad::WlSurface *subSurface = sub->GetSurface();
+	if ( !subSurface || !subSurface->HasBuffer() )
 		return;
 	if ( depth >= k_nMaxLayers )
 		return;
 
-	int x = parentX + sub->current.x;
-	int y = parentY + sub->current.y;
+	int x = parentX + sub->GetX();
+	int y = parentY + sub->GetY();
 
-	struct wlr_subsurface *child;
-
-	wl_list_for_each( child, &sub->surface->current.subsurfaces_below, current.link )
+	for ( lilypad::WlSubsurface *child : subSurface->GetCurrentSubsurfacesBelow() )
 		paint_subsurface_tree( child, x, y, parentLayer, zPos, frameInfo, depth + 1 );
 
-	paint_surface_layer( sub->surface, x, y, parentLayer, zPos, frameInfo );
+	paint_surface_layer( subSurface, x, y, parentLayer, zPos, frameInfo );
 
-	wl_list_for_each( child, &sub->surface->current.subsurfaces_above, current.link )
+	for ( lilypad::WlSubsurface *child : subSurface->GetCurrentSubsurfacesAbove() )
 		paint_subsurface_tree( child, x, y, parentLayer, zPos, frameInfo, depth + 1 );
-}
-
-struct PopupPaintData_t {
-	FrameInfo_t::Layer_t *parentLayer;
-	uint32_t zPos;
-	struct FrameInfo_t *frameInfo;
-};
-
-static void paint_popup_surface( struct wlr_surface *surface, int x, int y, void *data )
-{
-	PopupPaintData_t *popupData = (PopupPaintData_t *) data;
-	paint_surface_layer( surface, x, y, popupData->parentLayer, popupData->zPos, popupData->frameInfo );
 }
 
 static FrameInfo_t::Layer_t *
@@ -2967,7 +2965,7 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 	// layers are drawn above the base plane they belong to.
 	if ( layer && ( flags & ( PaintWindowFlag::BasePlane | PaintWindowFlag::SurfaceTree ) ) && lastCommit )
 	{
-		struct wlr_surface *rootSurface = lastCommit->surf;
+		lilypad::WlSurface *rootSurface = lastCommit->surf;
 		if ( rootSurface )
 		{
 			wlserver_emit_and_wait( [&]
@@ -2975,20 +2973,22 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 				if ( rootSurface == w->main_surface() || rootSurface == w->override_surface() )
 				{
 					static bool s_bWarnedAboutBelowSubsurfaces = false;
-					if ( !s_bWarnedAboutBelowSubsurfaces && !wl_list_empty( &rootSurface->current.subsurfaces_below ) )
+					if ( !s_bWarnedAboutBelowSubsurfaces && !rootSurface->GetCurrentSubsurfacesBelow().empty() )
 					{
 						non_toplevel_log.warnf( "ignoring below subsurfaces" );
 						s_bWarnedAboutBelowSubsurfaces = true;
 					}
 
-					struct wlr_subsurface *sub;
-					wl_list_for_each( sub, &rootSurface->current.subsurfaces_above, current.link )
+					for ( lilypad::WlSubsurface *sub : rootSurface->GetCurrentSubsurfacesAbove() )
 						paint_subsurface_tree( sub, 0, 0, layer, g_zposSubsurface, frameInfo, 0 );
 
-					if ( struct wlr_xdg_surface *xdgSurface = wlr_xdg_surface_try_from_wlr_surface( rootSurface ) )
+					if ( lilypad::XdgSurface *xdgSurface = lilypad::XdgSurface::TryFromSurface( rootSurface ) )
 					{
-						PopupPaintData_t popupData = { layer, g_zposSubsurface, frameInfo };
-						wlr_xdg_surface_for_each_popup_surface( xdgSurface, paint_popup_surface, &popupData );
+						xdgSurface->ForEachPopupSurface(
+							[&]( lilypad::WlSurface *surface, int32_t x, int32_t y )
+							{
+								paint_surface_layer( surface, x, y, layer, g_zposSubsurface, frameInfo );
+							} );
 					}
 				}
 			} );
@@ -5486,7 +5486,7 @@ void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > 
 	ctx->focus.ulCurrentFocusSerial = ulFocusSerial;
 }
 
-wlr_surface *win_surface(steamcompmgr_win_t *window)
+lilypad::WlSurface *win_surface(steamcompmgr_win_t *window)
 {
 	if (!window)
 		return nullptr;
@@ -5899,7 +5899,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	{
 		wlserver_emit_and_wait( [&]
 		{
-			struct wlr_surface *pClicked = wlserver.clicked_overlay;
+			lilypad::WlSurface *pClicked = wlserver.clicked_overlay;
 			std::vector<steamcompmgr_win_t *> overlays = layer_overlays_top_down( pFocus );
 			auto iter = std::find_if( overlays.begin(), overlays.end(),
 				[]( steamcompmgr_win_t *w ) { return w->xdg().surface.uLayerInputFocusMode == 1; } );
@@ -5947,7 +5947,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		wlserver_emit_and_wait( [&]
 		{
 			// The Steam overlay paints above layer overlays.
-			std::vector<struct wlr_surface *> pointerOverlays;
+			std::vector<lilypad::WlSurface *> pointerOverlays;
 			if ( !steam_overlay_has_input( pFocus ) )
 			{
 				for ( steamcompmgr_win_t *w : layer_overlays_top_down( pFocus ) )
@@ -6912,7 +6912,7 @@ static void configure_request(xwayland_ctx_t *ctx, XConfigureRequestEvent *confi
 		// Any window moved during a press may be the drag target, the anchor only applies under the pointer.
 		wlserver_emit_and_wait( [&]
 		{
-			struct wlr_surface *pSurface = w->main_surface();
+			lilypad::WlSurface *pSurface = w->main_surface();
 			if ( pSurface && wlserver_input_held() )
 			{
 				// An axis the request leaves out falls back to where the anchor last saw it.
@@ -7168,8 +7168,8 @@ damage_win(xwayland_ctx_t *ctx, XDamageNotifyEvent *de)
 static void
 handle_wl_surface_id(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, uint32_t surfaceID)
 {
-	struct wlr_surface *current_surface = NULL;
-	struct wlr_surface *main_surface = NULL;
+	lilypad::WlSurface *current_surface = NULL;
+	lilypad::WlSurface *main_surface = NULL;
 
 	wlserver_emit_and_wait( [&]
 	{
@@ -7654,7 +7654,7 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 {
 	assert( wlserver_is_command_thread() );
 
-	wlr_surface *current_surface = w->current_surface();
+	lilypad::WlSurface *current_surface = w->current_surface();
 	if ( current_surface && w->unlockedForFrameCallback && w->receivedDoneCommit )
 	{
 		// TODO: Look into making this _RAW
@@ -7663,6 +7663,7 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 
+		lilypad::WlSurface *main_surface = w->main_surface();
 		w->unlockedForFrameCallback = false;
 		w->receivedDoneCommit = false;
 
@@ -7673,23 +7674,21 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		w->last_commit_first_latch_time = bOnSchedule ? ulSchedule : ulNow;
 
 		// Acknowledge commit once.
-		wlr_surface *main_surface = w->main_surface();
 		if ( main_surface != nullptr )
 		{
 			// Subsurfaces and popups commit independently of their toplevel.
-			wlr_surface_for_each_surface( main_surface,
-				[]( struct wlr_surface *surf, int, int, void *data ) {
-					wlserver_send_frame_done( surf, static_cast<const struct timespec *>( data ) );
-				}, &now );
+			main_surface->ForEachSurface(
+				[&]( lilypad::WlSurface *surf, int32_t, int32_t ) {
+					wlserver_send_frame_done( surf, &now );
+				} );
 
 			wlserver_wl_surface_info *wl_info = get_wl_surface_info( main_surface );
 			if ( wl_info && wl_info->xdg_surface && wl_info->xdg_surface->xdg_surface )
 			{
-				wlr_xdg_surface_for_each_popup_surface(
-					wl_info->xdg_surface->xdg_surface,
-					[]( struct wlr_surface *surf, int, int, void *data ) {
-						wlserver_send_frame_done( surf, static_cast<const struct timespec *>( data ) );
-					}, &now );
+				wl_info->xdg_surface->xdg_surface->ForEachPopupSurface(
+					[&]( lilypad::WlSurface *surf, int32_t, int32_t ) {
+						wlserver_send_frame_done( surf, &now );
+					} );
 			}
 		}
 
@@ -9130,7 +9129,7 @@ void handle_presented_for_window( steamcompmgr_win_t* w )
 		}
 	}
 
-	if (struct wlr_surface *surface = w->current_surface())
+	if ( lilypad::WlSurface *surface = w->current_surface() )
 	{
 		auto info = get_wl_surface_info(surface);
 		if ( info && ( info->last_refresh_cycle != refresh_cycle || info->last_refresh_interval != refresh_interval ) )
@@ -9240,13 +9239,13 @@ static PooledImage_t *GetOverrideBlitImage( steamcompmgr_win_t *w, CVulkanTextur
 	return GetPooledImage( w->overrideBlitImages, w->uNextOverrideBlitImage, pLike->width(), pLike->height(), pLike->drmFormat(), imageFlags, "override blit" );
 }
 
-static std::optional<VulkanTimelinePoint_t> GetBufferWait( PooledImage_t &image, const std::shared_ptr<gamescope::CAcquireTimelinePoint> &pAcquirePoint, struct wlr_buffer *pBuffer )
+static std::optional<VulkanTimelinePoint_t> GetBufferWait( PooledImage_t &image, const std::shared_ptr<gamescope::CAcquireTimelinePoint> &pAcquirePoint, lilypad::WlBuffer *pBuffer )
 {
 	if ( pAcquirePoint )
 		return VulkanTimelinePoint_t{ pAcquirePoint->GetTimeline()->ToVkSemaphore(), pAcquirePoint->GetPoint() };
 
 	struct wlr_dmabuf_attributes dmabuf = {0};
-	if ( !wlr_buffer_get_dmabuf( pBuffer, &dmabuf ) )
+	if ( !buffer_get_dmabuf( pBuffer, &dmabuf ) )
 		return VulkanTimelinePoint_t{};
 
 	const uint64_t ulPoint = ++image.ulLastPoint;
@@ -9301,8 +9300,8 @@ static std::optional<uint64_t> MergeBlitsOverOverride( steamcompmgr_win_t *w, co
 	if ( !pImage )
 		return std::nullopt;
 
-	std::optional<VulkanTimelinePoint_t> oBaseWait = GetBufferWait( *pImage, pBase->pAcquirePoint, pBase->buf );
-	std::optional<VulkanTimelinePoint_t> oBlitWait = GetBufferWait( *pImage, entry.pAcquirePoint, entry.buf );
+	std::optional<VulkanTimelinePoint_t> oBaseWait = GetBufferWait( *pImage, pBase->pAcquirePoint, pBase->buf.get() );
+	std::optional<VulkanTimelinePoint_t> oBlitWait = GetBufferWait( *pImage, entry.pAcquirePoint, entry.buf.get() );
 	if ( !oBaseWait || !oBlitWait )
 		return std::nullopt;
 
@@ -9356,15 +9355,14 @@ gamescope::ConVar<bool> cv_surface_update_force_only_current_surface( "surface_u
 
 void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, steamcompmgr_win_t *w, ResListEntry_t& reslistentry)
 {
-	struct wlr_buffer *buf = reslistentry.buf;
+	lilypad::Rc<lilypad::WlBuffer> buf = std::move( reslistentry.buf );
 
 	if ( w == nullptr )
 	{
-		wlserver_emit( [timing = std::move( reslistentry.present_timing ), feedbacks = std::move( reslistentry.presentation_feedbacks ), buf]() mutable
+		wlserver_emit( [timing = std::move( reslistentry.present_timing ), feedbacks = std::move( reslistentry.presentation_feedbacks )]() mutable
 		{
 			wlserver_present_timing_discard( timing );
 			wlserver_presentation_feedback_discard( feedbacks );
-			wlr_buffer_unlock( buf );
 		} );
 		xwm_log.errorf( "waylandres but no win" );
 		return;
@@ -9378,7 +9376,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	// If there are random commits that are really thin/small when we have the WSI layer active ever,
 	// let's just ignore these as they are probably bogus commits from glamor.
-	bool bPossiblyBogus = reslistentry.buf->width <= 2 || reslistentry.buf->height <= 2;
+	bool bPossiblyBogus = buf->TextureRef().GetWidth() <= 2 || buf->TextureRef().GetHeight() <= 2;
 
 	// If the buffer has no damage, always prefer our override surface.
 	bool bHasDamage = ( reslistentry.damageExtents.x2 - reslistentry.damageExtents.x1 ) > 2 &&
@@ -9404,11 +9402,10 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	if ( bOnlyCurrentSurface && !for_current_surface )
 	{
-		wlserver_emit( [timing = std::move( reslistentry.present_timing ), feedbacks = std::move( reslistentry.presentation_feedbacks ), buf]() mutable
+		wlserver_emit( [timing = std::move( reslistentry.present_timing ), feedbacks = std::move( reslistentry.presentation_feedbacks )]() mutable
 		{
 			wlserver_present_timing_discard( timing );
 			wlserver_presentation_feedback_discard( feedbacks );
-			wlr_buffer_unlock( buf );
 		} );
 		w->receivedDoneCommit = true;
 		return;
@@ -9423,7 +9420,6 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	if ( already_exists && !reslistentry.feedback && reslistentry.presentation_feedbacks.empty() && !reslistentry.present_timing.serial )
 	{
-		wlserver_emit( [buf] { wlr_buffer_unlock( buf ); } );
 		xwm_log.debugf( "got the same buffer committed twice, ignoring." );
 
 		// If we have a duplicated commit + frame callback, ensure that is signalled.
@@ -9596,7 +9592,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 		if ( reslistentry.pReleasePoint )
 			pBackendFb->SetReleasePoint( reslistentry.pReleasePoint );
 		else
-			pBackendFb->SetBuffer( buf );
+			pBackendFb->SetBuffer( buf.get() );
 	}
 
 	if ( eventFd != gamescope::CAcquireTimelinePoint::k_InvalidEvent )
@@ -9612,7 +9608,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 	else
 	{
 		struct wlr_dmabuf_attributes dmabuf = {0};
-		if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
+		if ( buffer_get_dmabuf( buf.get(), &dmabuf ) )
 		{
 			fence = dup( dmabuf.fd[0] );
 		}
@@ -9641,9 +9637,8 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 void check_new_xwayland_res(xwayland_ctx_t *ctx)
 {
-	// When importing buffer, we'll potentially need to wait on the Wayland
-	// thread (e.g. wlr_buffer_lock). We can't do this with a
-	// wayland_commit_queue lock because that thread takes it to queue commits.
+	// When importing buffers, we must not hold wayland_commit_lock while emitting onto
+	// the Wayland command thread because that thread takes it to queue commits.
 	std::vector<ResListEntry_t>& tmp_queue = ctx->xwayland_server->retrieve_commits();
 
 	for ( uint32_t i = 0; i < tmp_queue.size(); i++ )
@@ -9653,26 +9648,28 @@ void check_new_xwayland_res(xwayland_ctx_t *ctx)
 	}
 }
 
-static struct wlr_surface *surface_commit_root( struct wlr_surface *surface )
+static lilypad::WlSurface *surface_commit_root( lilypad::WlSurface *surface )
 {
 	if ( !surface )
 		return nullptr;
 
-	while ( struct wlr_xdg_surface *xdgSurface = wlr_xdg_surface_try_from_wlr_surface( surface ) )
+	while ( lilypad::XdgSurface *xdgSurface = lilypad::XdgSurface::TryFromSurface( surface ) )
 	{
-		if ( xdgSurface->role != WLR_XDG_SURFACE_ROLE_POPUP )
+		if ( xdgSurface->GetRoleType() != lilypad::XdgSurface::Role::Popup )
 			break;
 
-		surface = xdgSurface->popup->parent;
+		surface = xdgSurface->GetPopup() ? xdgSurface->GetPopup()->GetParentSurface() : nullptr;
+		if ( !surface )
+			return nullptr;
 	}
 
-	return wlr_surface_get_root_surface( surface );
+	return surface->GetRootSurface();
 }
 
 static void check_new_non_toplevel_res()
 {
 	struct NonToplevelImport_t {
-		std::shared_ptr<struct wlr_buffer> buf;
+		lilypad::Rc<lilypad::WlBuffer> buf;
 		std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint;
 	};
 
@@ -9695,8 +9692,7 @@ static void check_new_non_toplevel_res()
 		{
 			NonToplevelCommit_t commit = {};
 			commit.surf = entry.surf;
-			commit.buf = std::shared_ptr<struct wlr_buffer>( entry.buf,
-				[]( struct wlr_buffer *pBuffer ) { wlr_buffer_unlock( pBuffer ); } );
+			commit.buf = entry.buf;
 			commit.root = surface_commit_root( entry.surf );
 
 			steamcompmgr_win_t *pRootWin = nullptr;
@@ -9734,11 +9730,11 @@ static void check_new_non_toplevel_res()
 		{
 			struct wlr_dmabuf_attributes dmabuf = {};
 			gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb;
-			if ( wlr_buffer_get_dmabuf( import.buf.get(), &dmabuf ) )
+			if ( buffer_get_dmabuf( import.buf.get(), &dmabuf ) )
 				pBackendFb = GetBackend()->ImportDmabufToBackend( &dmabuf );
 
 			gamescope::PrivateRc<CVulkanTexture> pTex =
-				vulkan_create_texture_from_wlr_buffer( import.buf.get(), std::move( pBackendFb ) );
+				vulkan_create_texture_from_lilypad_buffer( import.buf.get(), std::move( pBackendFb ) );
 			if ( pTex )
 				s_BufferMemos.MemoizeBuffer( import.buf.get(), std::move( pTex ) );
 		}
@@ -12019,7 +12015,7 @@ steamcompmgr_main(int argc, char **argv)
 	steamcompmgr_exit();
 }
 
-struct wlr_surface *steamcompmgr_get_server_input_surface( size_t idx )
+lilypad::WlSurface *steamcompmgr_get_server_input_surface( size_t idx )
 {
 	gamescope_xwayland_server_t *server = wlserver_get_xwayland_server( idx );
 	if ( server && server->ctx && server->ctx->focus.inputFocusWindow && server->ctx->focus.inputFocusWindow->xwayland().surface.main_surface )

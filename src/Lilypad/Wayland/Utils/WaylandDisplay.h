@@ -5,6 +5,9 @@
 #include <Lilypad/Wayland/Utils/WaylandClient.h>
 #include <Lilypad/Wayland/Utils/WaylandListener.h>
 
+#include <Lilypad/DRM/DrmModifierProvider.h>
+#include <Lilypad/DRM/ShmFormatProvider.h>
+
 #include <Lilypad/Utils/Waitable.h>
 #include <Lilypad/Utils/CommandThread.h>
 #include <Lilypad/Utils/DeletePtr.h>
@@ -12,6 +15,7 @@
 #include <Lilypad/Utils/Registry.h>
 #include <Lilypad/Core/Log.h>
 
+#include <atomic>
 #include <cassert>
 #include <memory>
 #include <unordered_set>
@@ -43,7 +47,10 @@ namespace lilypad
         ~WaylandDisplay()
         {
             m_destructing = true;
+            m_alive->store(false, std::memory_order_release);
         }
+
+        std::shared_ptr<std::atomic<bool>> GetAliveToken() const { return m_alive; }
 
         virtual int GetFD()
         {
@@ -157,6 +164,22 @@ namespace lilypad
             new WaylandClient{ this, client };
         }
 
+        void LinkDrmModifierProvider(Rc<IDrmModifierProvider> provider, dev_t device)
+        {
+            m_modifierProvider = std::move(provider);
+            m_drmDevice = device;
+        }
+
+        const Rc<IDrmModifierProvider> &GetDrmModifierProvider() const { return m_modifierProvider; }
+        dev_t GetDrmDevice() const { return m_drmDevice; }
+
+        void LinkShmFormatProvider(Rc<IShmFormatProvider> provider)
+        {
+            m_shmFormatProvider = std::move(provider);
+        }
+
+        const Rc<IShmFormatProvider> &GetShmFormatProvider() const { return m_shmFormatProvider; }
+
         bool IsCommandThread()
         {
             return pthread_self() == m_thread.GetThreadHandle();
@@ -178,6 +201,11 @@ namespace lilypad
         std::vector<std::unique_ptr<IWaylandProtocol>> m_protocols;
 
         bool m_destructing = false;
+        std::shared_ptr<std::atomic<bool>> m_alive = std::make_shared<std::atomic<bool>>(true);
+
+        Rc<IDrmModifierProvider> m_modifierProvider;
+        dev_t m_drmDevice = 0;
+        Rc<IShmFormatProvider> m_shmFormatProvider;
 
         bool m_available = false;
         char m_socketName[32]{};

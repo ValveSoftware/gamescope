@@ -7,22 +7,66 @@
 namespace lilypad
 {
 
+	namespace detail
+	{
+		template <typename... Args>
+		using WaylandNullFn = void (*)(Args...);
+
+		template <typename... Args>
+		using WaylandRequestFn = void (*)(wl_client *, wl_resource *, Args...);
+
+		struct WaylandProtoNull
+		{
+			template <typename... Args>
+			static void Invoke(Args...) {}
+
+			template <typename... Args>
+			constexpr operator WaylandNullFn<Args...>() const
+			{
+				return &Invoke<Args...>;
+			}
+		};
+
+		struct WaylandProtoDestroy
+		{
+			template <typename... Args>
+			static void Invoke(wl_client *, wl_resource *resource, Args...)
+			{
+				wl_resource_destroy(resource);
+			}
+
+			template <typename... Args>
+			constexpr operator WaylandRequestFn<Args...>() const
+			{
+				return &Invoke<Args...>;
+			}
+		};
+
+		template <typename T, auto Method>
+		struct WaylandProtoThunk
+		{
+			template <typename... Args>
+			static void Invoke(wl_client *, wl_resource *resource, Args... args)
+			{
+				T *object = reinterpret_cast<T *>(wl_resource_get_user_data(resource));
+				PrivateRc<T> self{ object };
+				(object->*Method)(std::forward<Args>(args)...);
+			}
+
+			template <typename... Args>
+			constexpr operator WaylandRequestFn<Args...>() const
+			{
+				return &Invoke<Args...>;
+			}
+		};
+	}
+
 	#define CONCAT1(x, y) x ## y
 	#define CONCAT(x, y) CONCAT1(x, y)
 
-	#define WL_PROTO_NULL() [] <typename... Args> (Args... args) { }
-	#define WL_PROTO_DESTROY(wire_name) . wire_name = [] <typename... Args> (wl_client *client, wl_resource *resource, Args... args) \
-		{ \
-			(void)client; \
-			wl_resource_destroy(resource); \
-		}
-	#define WL_PROTO(type, wire_name, name) \
-		. wire_name = [] <typename... Args> (wl_client *client, wl_resource *resource, Args... args) \
-		{ \
-			(void)client; \
-			type *object = reinterpret_cast<type *>(wl_resource_get_user_data(resource)); \
-			object->name(std::forward<Args>(args)...); \
-		}
+	#define WL_PROTO_NULL() ::lilypad::detail::WaylandProtoNull{}
+	#define WL_PROTO_DESTROY(wire_name) . wire_name = ::lilypad::detail::WaylandProtoDestroy{}
+	#define WL_PROTO(type, wire_name, name) . wire_name = ::lilypad::detail::WaylandProtoThunk<type, &type::name>{}
 	#define WL_PROTO_WIRE(type, wire_name) \
 		WL_PROTO( type, wire_name, CONCAT(wire_, wire_name) )
 
@@ -84,6 +128,15 @@ namespace lilypad
 			return object;
 		}
 
+		template <typename T>
+		static T *TryFromWlResource(wl_resource *resource)
+		{
+			if (!resource || !wl_resource_instance_of(resource, T::Interface, &T::Implementation))
+				return nullptr;
+
+			return FromWlResource<T>(resource);
+		}
+
 		template <typename T, typename... Args>
 		static T *Create(wl_client *client, uint32_t version, uint32_t uId, Args... args)
 		{
@@ -104,17 +157,7 @@ namespace lilypad
 			if constexpr (requires { T::Implementation; })
 				implementation = &T::Implementation;
 
-			wl_resource_set_implementation(resource, implementation, object,
-			[] (wl_resource *resource)
-			{
-				T *object = WaylandResource::FromWlResource<T>(resource);
-				if (!object)
-					return;
-				object->OnResourceDestroyed();
-				assert(object->m_resource == resource);
-				object->m_resource = nullptr;
-				object->ReleasePrivate();
-			});
+			wl_resource_set_implementation(resource, implementation, object, &DestroyResourceCallback<T>);
 
 			object->AddRefPrivate();
 			return object;
@@ -158,6 +201,19 @@ namespace lilypad
 	protected:
 		wl_resource *m_resource = nullptr;
 		uint32_t m_version = 0;
+
+	private:
+		template <typename T>
+		static void DestroyResourceCallback(wl_resource *resource)
+		{
+			T *object = WaylandResource::FromWlResource<T>(resource);
+			if (!object)
+				return;
+			object->OnResourceDestroyed();
+			assert(object->m_resource == resource);
+			object->m_resource = nullptr;
+			object->ReleasePrivate();
+		}
 	};
 
 }

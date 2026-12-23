@@ -12,11 +12,11 @@
 
 #include <linux/input-event-codes.h>
 
-#include "wlr_begin.hpp"
-#include <wlr/interfaces/wlr_keyboard.h>
-#include <wlr/types/wlr_keyboard.h>
-#include <wlr/types/wlr_seat.h>
-#include "wlr_end.hpp"
+#include <Lilypad/Wayland/Core/wl_seat.h>
+
+static constexpr uint32_t k_ImeModShift = 1u << 0;
+static constexpr uint32_t k_ImeModCtrl = 1u << 2;
+static constexpr uint32_t k_ImeModAlt = 1u << 3;
 
 struct wlserver_input_method_manager *global_manager = nullptr;
 
@@ -102,12 +102,12 @@ struct wlserver_input_method {
 	} pending;
 
 	// Used to send emulated input events
-	struct wlr_keyboard keyboard;
+	lilypad::SeatKeyboard keyboard;
 	std::deque<struct wlserver_input_method_key> keys;
 	uint32_t next_keycode_index;
 	int32_t held_keycode;
 	xkb_mod_mask_t held_modifier_mask;
-	struct wlr_keyboard_modifiers prev_mods;
+	lilypad::KeyboardModifiers prev_mods;
 
 	struct wl_event_source *ime_reset_ime_keyboard_event_source;
 	struct wl_event_source *ime_release_ime_keypress_event_source;
@@ -265,50 +265,50 @@ static struct xkb_keymap *generate_keymap(struct wlserver_input_method *ime)
 static int release_key_if_needed(void *data)
 {
 	struct wlserver_input_method *ime = (struct wlserver_input_method *)data;
-	struct wlr_seat *seat = ime->manager->server->wlr.seat;
+	lilypad::Seat *seat = ime->manager->server->seat;
 
 	if (ime->held_keycode >= 0)
-		wlr_seat_keyboard_notify_key(seat, 0, ime->held_keycode, WL_KEYBOARD_KEY_STATE_RELEASED);
+		seat->KeyboardKey(0, ime->held_keycode, false);
 	ime->held_keycode = -1;
 
 	if (ime->held_modifier_mask)
 	{
-		if (ime->held_modifier_mask & WLR_MODIFIER_ALT)
-			wlr_seat_keyboard_notify_key(seat, 0, KEY_LEFTALT, WL_KEYBOARD_KEY_STATE_RELEASED);
-		if (ime->held_modifier_mask & WLR_MODIFIER_CTRL)
-			wlr_seat_keyboard_notify_key(seat, 0, KEY_LEFTCTRL, WL_KEYBOARD_KEY_STATE_RELEASED);
-		if (ime->held_modifier_mask & WLR_MODIFIER_SHIFT)
-			wlr_seat_keyboard_notify_key(seat, 0, KEY_LEFTSHIFT, WL_KEYBOARD_KEY_STATE_RELEASED);
-		wlr_seat_keyboard_notify_modifiers(seat, &ime->prev_mods);
+		if (ime->held_modifier_mask & k_ImeModAlt)
+			seat->KeyboardKey(0, KEY_LEFTALT, false);
+		if (ime->held_modifier_mask & k_ImeModCtrl)
+			seat->KeyboardKey(0, KEY_LEFTCTRL, false);
+		if (ime->held_modifier_mask & k_ImeModShift)
+			seat->KeyboardKey(0, KEY_LEFTSHIFT, false);
+		seat->KeyboardSendModifiers(ime->prev_mods);
 	}
-	ime->prev_mods = wlr_keyboard_modifiers{0};
+	ime->prev_mods = lilypad::KeyboardModifiers{};
 	ime->held_modifier_mask = 0;
 
 	return 0;
 }
 
-static void press_key(struct wlserver_input_method *ime, uint32_t keycode, struct wlr_keyboard_modifiers *pmods = nullptr)
+static void press_key(struct wlserver_input_method *ime, uint32_t keycode, const lilypad::KeyboardModifiers *pmods = nullptr)
 {
-	struct wlr_seat *seat = ime->manager->server->wlr.seat;
+	lilypad::Seat *seat = ime->manager->server->seat;
 
 	release_key_if_needed(ime);
 
 	if (pmods)
 	{
-		if (seat->keyboard_state.keyboard != nullptr)
-			ime->prev_mods = seat->keyboard_state.keyboard->modifiers;
-		wlr_seat_keyboard_notify_modifiers(seat, pmods);
+		if (lilypad::SeatKeyboard *curKeyboard = seat->GetKeyboard())
+			ime->prev_mods = curKeyboard->GetModifiers();
+		seat->KeyboardSendModifiers(*pmods);
 		ime->held_modifier_mask = pmods->depressed & ~ime->prev_mods.depressed;
-		if (ime->held_modifier_mask & WLR_MODIFIER_SHIFT)
-			wlr_seat_keyboard_notify_key(seat, 0, KEY_LEFTSHIFT, WL_KEYBOARD_KEY_STATE_PRESSED);
-		if (ime->held_modifier_mask & WLR_MODIFIER_CTRL)
-			wlr_seat_keyboard_notify_key(seat, 0, KEY_LEFTCTRL, WL_KEYBOARD_KEY_STATE_PRESSED);
-		if (ime->held_modifier_mask & WLR_MODIFIER_ALT)
-			wlr_seat_keyboard_notify_key(seat, 0, KEY_LEFTALT, WL_KEYBOARD_KEY_STATE_PRESSED);
+		if (ime->held_modifier_mask & k_ImeModShift)
+			seat->KeyboardKey(0, KEY_LEFTSHIFT, true);
+		if (ime->held_modifier_mask & k_ImeModCtrl)
+			seat->KeyboardKey(0, KEY_LEFTCTRL, true);
+		if (ime->held_modifier_mask & k_ImeModAlt)
+			seat->KeyboardKey(0, KEY_LEFTALT, true);
 	}
 
 	// Note: Xwayland doesn't care about the time field of the events
-	wlr_seat_keyboard_notify_key(seat, 0, keycode, WL_KEYBOARD_KEY_STATE_PRESSED);
+	seat->KeyboardKey(0, keycode, true);
 	ime->held_keycode = keycode;
 
 	wl_event_source_timer_update(ime->ime_release_ime_keypress_event_source, 30 /* ms */);
@@ -316,10 +316,13 @@ static void press_key(struct wlserver_input_method *ime, uint32_t keycode, struc
 
 static bool try_type_keysym(struct wlserver_input_method *ime, xkb_keysym_t keysym)
 {
-	struct wlr_seat *seat = ime->manager->server->wlr.seat;
-	struct wlr_keyboard *keyboard = ime->manager->server->wlr.virtual_keyboard_device;
+	lilypad::Seat *seat = ime->manager->server->seat;
+	lilypad::SeatKeyboard *keyboard = ime->manager->server->virtual_keyboard;
 
-	struct xkb_keymap *keymap = keyboard->keymap;
+	struct xkb_keymap *keymap = keyboard->GetKeymap();
+	if (!keymap)
+		return false;
+
 	xkb_keycode_t min_keycode = xkb_keymap_min_keycode(keymap);
 	xkb_keycode_t max_keycode = xkb_keymap_max_keycode(keymap);
 	for (xkb_keycode_t keycode = min_keycode; keycode <= max_keycode; keycode++) {
@@ -342,15 +345,15 @@ static bool try_type_keysym(struct wlserver_input_method *ime, xkb_keysym_t keys
 					continue;
 				}
 
-				xkb_mod_mask_t allowed = WLR_MODIFIER_SHIFT | WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT;
+				xkb_mod_mask_t allowed = k_ImeModShift | k_ImeModCtrl | k_ImeModAlt;
 				if ((mask & allowed) != mask) {
 					continue;
 				}
 
 				release_key_if_needed(ime); // before keymap change
-				wlr_seat_set_keyboard(seat, keyboard);
+				seat->SetKeyboard(keyboard);
 
-				struct wlr_keyboard_modifiers mods = {
+				lilypad::KeyboardModifiers mods = {
 					.depressed = mask,
 				};
 				assert(keycode >= 8);
@@ -393,12 +396,12 @@ void type_text(struct wlserver_input_method *ime, const char *text)
 		ime_log.errorf("failed to generate keymap");
 		return;
 	}
-	wlr_keyboard_set_keymap(&ime->keyboard, keymap);
+	ime->keyboard.SetKeymap(keymap);
 	xkb_keymap_unref(keymap);
 
-	struct wlr_seat *seat = ime->manager->server->wlr.seat;
+	lilypad::Seat *seat = ime->manager->server->seat;
 	release_key_if_needed(ime); // before keymap change
-	wlr_seat_set_keyboard(seat, &ime->keyboard);
+	seat->SetKeyboard(&ime->keyboard);
 
 	// Note: Xwayland doesn't care about the time field of the events
 	for (size_t i = 0; i < keycodes.size(); i++) {
@@ -429,12 +432,12 @@ void perform_action(struct wlserver_input_method *ime, enum gamescope_input_meth
 		ime_log.errorf("failed to generate keymap");
 		return;
 	}
-	wlr_keyboard_set_keymap(&ime->keyboard, keymap);
+	ime->keyboard.SetKeymap(keymap);
 	xkb_keymap_unref(keymap);
 
-	struct wlr_seat *seat = ime->manager->server->wlr.seat;
+	lilypad::Seat *seat = ime->manager->server->seat;
 	release_key_if_needed(ime); // before keymap change
-	wlr_seat_set_keyboard(seat, &ime->keyboard);
+	seat->SetKeyboard(&ime->keyboard);
 
 	press_key(ime, key.keycode);
 
@@ -532,7 +535,6 @@ void destroy_ime(struct wlserver_input_method *ime)
 	release_key_if_needed(ime);
 	wl_event_source_remove(ime->ime_reset_ime_keyboard_event_source);
 	wl_event_source_remove(ime->ime_release_ime_keypress_event_source);
-	wlr_keyboard_finish(&ime->keyboard);
 	free(ime->pending.string);
 }
 
@@ -546,12 +548,6 @@ static void ime_handle_resource_destroy(struct wl_resource *ime_resource)
 
 	delete ime;
 }
-
-static void handle_led_update(struct wlr_keyboard *keyboard, uint32_t leds) {}
-
-static const struct wlr_keyboard_impl keyboard_impl = {
-	.led_update = handle_led_update,
-};
 
 static int reset_ime_keyboard(void *data)
 {
@@ -579,11 +575,9 @@ static void manager_handle_create_input_method(struct wl_client *client, struct 
 	ime->next_keycode_index = 0;
 	ime->held_keycode = -1;
 	ime->held_modifier_mask = 0;
-	ime->prev_mods = wlr_keyboard_modifiers{0};
+	ime->prev_mods = lilypad::KeyboardModifiers{};
 
-	wlr_keyboard_init(&ime->keyboard, &keyboard_impl, "ime");
-
-	wlr_keyboard_set_repeat_info(&ime->keyboard, 0, 0);
+	ime->keyboard.SetRepeatInfo(0, 0);
 
 	wl_resource_set_user_data(ime->resource, ime);
 	gamescope_input_method_send_done(ime->resource, ime->serial);
@@ -601,11 +595,9 @@ struct wlserver_input_method *create_local_ime()
 	ime->next_keycode_index = 0;
 	ime->held_keycode = -1;
 	ime->held_modifier_mask = 0;
-	ime->prev_mods = wlr_keyboard_modifiers{0};
+	ime->prev_mods = lilypad::KeyboardModifiers{};
 
-	wlr_keyboard_init(&ime->keyboard, &keyboard_impl, "local_ime");
-
-	wlr_keyboard_set_repeat_info(&ime->keyboard, 0, 0);
+	ime->keyboard.SetRepeatInfo(0, 0);
 
 	ime->ime_reset_ime_keyboard_event_source = wl_event_loop_add_timer(global_manager->server->event_loop, reset_ime_keyboard, ime);
 	ime->ime_release_ime_keypress_event_source = wl_event_loop_add_timer(global_manager->server->event_loop, release_key_if_needed, ime);
@@ -636,9 +628,10 @@ static int reset_keyboard(void *data)
 	struct wlserver_t *wlserver = (struct wlserver_t *)data;
 
 	// Reset the keyboard if it's not set or set to an IME's
-	struct wlr_seat *seat = wlserver->wlr.seat;
-	if (seat->keyboard_state.keyboard == nullptr || seat->keyboard_state.keyboard->data == nullptr) {
-		wlr_seat_set_keyboard(seat, wlserver->wlr.virtual_keyboard_device);
+	lilypad::Seat *seat = wlserver->seat;
+	if (seat && (seat->GetKeyboard() == nullptr ||
+		(seat->GetKeyboard() != wlserver->virtual_keyboard && seat->GetKeyboard() != wlserver->group_keyboard))) {
+		seat->SetKeyboard(wlserver->virtual_keyboard);
 	}
 
 	return 0;

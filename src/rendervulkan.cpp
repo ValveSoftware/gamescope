@@ -28,9 +28,6 @@
 #if HAVE_DRM
 #include "drm_include.h"
 #endif
-#include "wlr_begin.hpp"
-#include <wlr/render/drm_format_set.h>
-#include "wlr_end.hpp"
 
 #include "rendervulkan.hpp"
 #include "main.hpp"
@@ -58,6 +55,8 @@
 #include "shaders/ffx_fsr1.h"
 
 #include "reshade_effect_manager.hpp"
+
+#include <Lilypad/Wayland/Core/wl_buffer.h>
 
 extern bool g_bWasPartialComposite;
 extern bool g_bAllowDeferredBackend;
@@ -130,8 +129,49 @@ gamescope::ConVar<uint32_t> cv_composite_debug{ "composite_debug", 0, "Debug com
 
 static std::map< VkFormat, std::map< uint64_t, VkDrmFormatModifierPropertiesEXT > > DRMModifierProps = {};
 static std::unordered_map<uint32_t, std::vector<uint64_t>> s_SampledModifierFormats = {};
-static struct wlr_drm_format_set sampledShmFormats = {};
-static struct wlr_drm_format_set sampledDRMFormats = {};
+
+namespace
+{
+	using lilypad::u32;
+
+	class CVulkanFormatProvider final
+		: public lilypad::RcObjectOverridable
+		, public lilypad::IDrmModifierProvider
+		, public lilypad::IShmFormatProvider
+	{
+	public:
+		RC_FORWARD( lilypad::RcObjectOverridable )
+
+		const lilypad::DrmFormatModifierSet &GetSupportedDrmModifiers() const override
+		{
+			return m_drmModifiers;
+		}
+
+		const lilypad::ShmFormatSet &GetSupportedShmFormats() const override
+		{
+			return m_shmFormats;
+		}
+
+		lilypad::DrmFormatModifierSet m_drmModifiers;
+		lilypad::ShmFormatSet m_shmFormats;
+	};
+
+	CVulkanFormatProvider *GetVulkanFormatProvider()
+	{
+		static lilypad::Rc<CVulkanFormatProvider> s_FormatProvider = new CVulkanFormatProvider();
+		return s_FormatProvider.get();
+	}
+}
+
+lilypad::Rc<lilypad::IDrmModifierProvider> vulkan_get_drm_modifier_provider( void )
+{
+	return GetVulkanFormatProvider();
+}
+
+lilypad::Rc<lilypad::IShmFormatProvider> vulkan_get_shm_format_provider( void )
+{
+	return GetVulkanFormatProvider();
+}
 
 std::span<const uint64_t> GetSupportedSampleModifiers( uint32_t uDrmFormat )
 {
@@ -2959,7 +2999,8 @@ bool vulkan_init_format(VkFormat format, uint32_t drmFormat)
 		return false;
 	}
 
-	wlr_drm_format_set_add( &sampledShmFormats, drmFormat, DRM_FORMAT_MOD_LINEAR );
+	if ( DRMFormatGetBPP( drmFormat ) != 0 )
+		GetVulkanFormatProvider()->m_shmFormats.insert( drmFormat );
 
 	if ( g_device.supportsModifiers() )
 	{
@@ -3007,8 +3048,8 @@ bool vulkan_init_format(VkFormat format, uint32_t drmFormat)
 					continue;
 			}
 
-			wlr_drm_format_set_add( &sampledDRMFormats, drmFormat, modifier );
 			s_SampledModifierFormats[ drmFormat ].emplace_back( modifier );
+			GetVulkanFormatProvider()->m_drmModifiers[ drmFormat ].insert( modifier );
 		}
 
 		DRMModifierProps[ format ] = map;
@@ -3019,7 +3060,7 @@ bool vulkan_init_format(VkFormat format, uint32_t drmFormat)
 		if ( GetBackend()->UsesModifiers() && !GetBackend()->SupportsInvalidModifier( drmFormat ) )
 			return false;
 
-		wlr_drm_format_set_add( &sampledDRMFormats, drmFormat, DRM_FORMAT_MOD_INVALID );
+		GetVulkanFormatProvider()->m_drmModifiers[ drmFormat ].insert( DRM_FORMAT_MOD_INVALID );
 		return false;
 	}
 }
@@ -3041,9 +3082,8 @@ bool vulkan_init_formats()
 	}
 
 	vk_log.infof( "supported DRM formats for sampling usage:" );
-	for ( size_t i = 0; i < sampledDRMFormats.len; i++ )
+	for ( const auto &[ fmt, modifiers ] : GetVulkanFormatProvider()->m_drmModifiers )
 	{
-		uint32_t fmt = sampledDRMFormats.formats[ i ].format;
 #if HAVE_DRM
 		char *name = drmGetFormatName(fmt);
 		vk_log.infof( "  %s (0x%" PRIX32 ")", name, fmt );
@@ -4857,109 +4897,40 @@ bool vulkan_supports_modifiers(void)
 	return g_device.supportsModifiers();
 }
 
-static void texture_destroy( struct wlr_texture *wlr_texture )
+static gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_shm_data(
+	const void *src,
+	uint32_t width,
+	uint32_t height,
+	uint32_t drmFormat,
+	size_t stride,
+	gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb )
 {
-	VulkanWlrTexture_t *tex = (VulkanWlrTexture_t *)wlr_texture;
-	wlr_buffer_unlock( tex->buf );
-	delete tex;
-}
-
-static const struct wlr_texture_impl texture_impl = {
-	.destroy = texture_destroy,
-};
-
-static const struct wlr_drm_format_set *renderer_get_texture_formats( struct wlr_renderer *wlr_renderer, uint32_t buffer_caps )
-{
-	if (buffer_caps & WLR_BUFFER_CAP_DMABUF)
-	{
-		return &sampledDRMFormats;
-	}
-	else if (buffer_caps & WLR_BUFFER_CAP_DATA_PTR)
-	{
-		return &sampledShmFormats;
-	}
-	else
-	{
+	uint32_t bpp = DRMFormatGetBPP( drmFormat );
+	if ( !src || width == 0 || height == 0 || bpp == 0 || stride < static_cast<size_t>( width ) * bpp )
 		return nullptr;
-	}
-}
 
-static int renderer_get_drm_fd( struct wlr_renderer *wlr_renderer )
-{
-	return g_device.drmRenderFd();
-}
-
-static struct wlr_texture *renderer_texture_from_buffer( struct wlr_renderer *wlr_renderer, struct wlr_buffer *buf )
-{
-	VulkanWlrTexture_t *tex = new VulkanWlrTexture_t();
-	wlr_texture_init( &tex->base, wlr_renderer, &texture_impl, buf->width, buf->height );
-	tex->buf = wlr_buffer_lock( buf );
-	// TODO: check format/modifier
-	// TODO: if DMA-BUF, try importing it into Vulkan
-	return &tex->base;
-}
-
-static struct wlr_render_pass *renderer_begin_buffer_pass( struct wlr_renderer *renderer, struct wlr_buffer *buffer, const struct wlr_buffer_pass_options *options )
-{
-	abort(); // unreachable
-}
-
-static const struct wlr_renderer_impl renderer_impl = {
-	.get_texture_formats = renderer_get_texture_formats,
-	.get_drm_fd = renderer_get_drm_fd,
-	.texture_from_buffer = renderer_texture_from_buffer,
-	.begin_buffer_pass = renderer_begin_buffer_pass,
-};
-
-struct wlr_renderer *vulkan_renderer_create( void )
-{
-	VulkanRenderer_t *renderer = new VulkanRenderer_t();
-	wlr_renderer_init(&renderer->base, &renderer_impl, WLR_BUFFER_CAP_DMABUF | WLR_BUFFER_CAP_DATA_PTR);
-	return &renderer->base;
-}
-
-gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb )
-{
-
-	struct wlr_dmabuf_attributes dmabuf = {0};
-	if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
-	{
-		return vulkan_create_texture_from_dmabuf( &dmabuf, pBackendFb );
-	}
-
-	VkResult result;
-
-	void *src;
-	uint32_t drmFormat;
-	size_t stride;
-	if ( !wlr_buffer_begin_data_ptr_access( buf, WLR_BUFFER_DATA_PTR_ACCESS_READ, &src, &drmFormat, &stride ) )
-	{
+	if ( stride > std::numeric_limits<VkDeviceSize>::max() / height )
 		return nullptr;
-	}
-
-	uint32_t width = buf->width;
-	uint32_t height = buf->height;
 
 	VkBufferCreateInfo bufferCreateInfo = {
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-		.size = stride * height,
+		.size = static_cast<VkDeviceSize>( stride ) * height,
 		.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
 	};
-	VkBuffer buffer;
-	result = g_device.vk.CreateBuffer( g_device.device(), &bufferCreateInfo, nullptr, &buffer );
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkResult result = g_device.vk.CreateBuffer( g_device.device(), &bufferCreateInfo, nullptr, &buffer );
 	if ( result != VK_SUCCESS )
-	{
-		wlr_buffer_end_data_ptr_access( buf );
 		return nullptr;
-	}
 
 	VkMemoryRequirements memRequirements;
-	g_device.vk.GetBufferMemoryRequirements(g_device.device(), buffer, &memRequirements);
+	g_device.vk.GetBufferMemoryRequirements( g_device.device(), buffer, &memRequirements );
 
-	uint32_t memTypeIndex =  g_device.findMemoryType(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, memRequirements.memoryTypeBits );
+	uint32_t memTypeIndex = g_device.findMemoryType(
+		VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+		memRequirements.memoryTypeBits );
 	if ( memTypeIndex == ~0u )
 	{
-		wlr_buffer_end_data_ptr_access( buf );
+		g_device.vk.DestroyBuffer( g_device.device(), buffer, nullptr );
 		return nullptr;
 	}
 
@@ -4969,34 +4940,37 @@ gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( stru
 		.memoryTypeIndex = memTypeIndex,
 	};
 
-	VkDeviceMemory bufferMemory;
-	result = g_device.vk.AllocateMemory( g_device.device(), &allocInfo, nullptr, &bufferMemory);
+	VkDeviceMemory bufferMemory = VK_NULL_HANDLE;
+	result = g_device.vk.AllocateMemory( g_device.device(), &allocInfo, nullptr, &bufferMemory );
 	if ( result != VK_SUCCESS )
 	{
-		wlr_buffer_end_data_ptr_access( buf );
+		g_device.vk.DestroyBuffer( g_device.device(), buffer, nullptr );
 		return nullptr;
 	}
+
+	auto cleanupStaging = [&]()
+	{
+		g_device.vk.DestroyBuffer( g_device.device(), buffer, nullptr );
+		g_device.vk.FreeMemory( g_device.device(), bufferMemory, nullptr );
+	};
 
 	result = g_device.vk.BindBufferMemory( g_device.device(), buffer, bufferMemory, 0 );
 	if ( result != VK_SUCCESS )
 	{
-		wlr_buffer_end_data_ptr_access( buf );
+		cleanupStaging();
 		return nullptr;
 	}
 
-	void *dst;
+	void *dst = nullptr;
 	result = g_device.vk.MapMemory( g_device.device(), bufferMemory, 0, VK_WHOLE_SIZE, 0, &dst );
 	if ( result != VK_SUCCESS )
 	{
-		wlr_buffer_end_data_ptr_access( buf );
+		cleanupStaging();
 		return nullptr;
 	}
 
 	memcpy( dst, src, stride * height );
-
 	g_device.vk.UnmapMemory( g_device.device(), bufferMemory );
-
-	wlr_buffer_end_data_ptr_access( buf );
 
 	gamescope::PrivateRc<CVulkanTexture> pTex = new CVulkanTexture();
 	CVulkanTexture::createFlags texCreateFlags;
@@ -5004,20 +4978,81 @@ gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( stru
 	texCreateFlags.bTransferSrc = true;
 	texCreateFlags.bTransferDst = true;
 	texCreateFlags.bFlippable = true;
-	if ( pTex->BInit( width, height, 1u, drmFormat, texCreateFlags, nullptr, 0, 0, nullptr, pBackendFb ) == false )
+	if ( !pTex->BInit( width, height, 1u, drmFormat, texCreateFlags, nullptr, 0, 0, nullptr, std::move( pBackendFb ) ) )
+	{
+		cleanupStaging();
 		return nullptr;
+	}
 
 	auto cmdBuffer = g_device.commandBuffer();
+	cmdBuffer->copyBufferToImage( buffer, 0, stride / bpp, pTex );
+	uint64_t sequence = g_device.submit( std::move( cmdBuffer ) );
+	g_device.wait( sequence );
 
-	cmdBuffer->copyBufferToImage( buffer, 0, stride / DRMFormatGetBPP(drmFormat), pTex);
-	// TODO: Sync this copyBufferToImage
-
-	uint64_t sequence = g_device.submit(std::move(cmdBuffer));
-
-	g_device.wait(sequence);
-
-	g_device.vk.DestroyBuffer(g_device.device(), buffer, nullptr);
-	g_device.vk.FreeMemory(g_device.device(), bufferMemory, nullptr);
-
+	cleanupStaging();
 	return pTex;
+}
+
+bool vulkan_dmabuf_from_lilypad( const lilypad::DmabufAttributes &src, struct wlr_dmabuf_attributes &dst )
+{
+	dst = {};
+	if ( src.planeCount == 0 || src.planeCount > WLR_DMABUF_MAX_PLANES )
+		return false;
+
+	dst.width = static_cast<int>( src.width );
+	dst.height = static_cast<int>( src.height );
+	dst.format = src.format;
+	dst.modifier = src.modifier;
+	dst.n_planes = static_cast<int>( src.planeCount );
+	for ( uint32_t i = 0; i < src.planeCount; i++ )
+	{
+		dst.offset[i] = src.plane[i].offset;
+		dst.stride[i] = src.plane[i].stride;
+		dst.fd[i] = *src.plane[i].fd;
+	}
+	return true;
+}
+
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_lilypad_buffer( lilypad::WlBuffer *buf, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb )
+{
+	if ( !buf )
+		return nullptr;
+
+	const lilypad::TextureImport &tex = buf->TextureRef();
+	if ( tex.IsDmabuf() )
+	{
+		struct wlr_dmabuf_attributes dmabuf = {};
+		if ( !vulkan_dmabuf_from_lilypad( tex.Get<lilypad::DmabufAttributes>(), dmabuf ) )
+			return nullptr;
+		return vulkan_create_texture_from_dmabuf( &dmabuf, std::move( pBackendFb ) );
+	}
+
+	if ( tex.IsShm() )
+	{
+		const lilypad::ShmTextureAttributes &attrs = tex.Get<lilypad::ShmTextureAttributes>();
+		if ( !attrs.pool )
+			return nullptr;
+		lilypad::ShmAccess access = attrs.Access();
+		return vulkan_create_texture_from_shm_data(
+			access.Ptr(),
+			attrs.width,
+			attrs.height,
+			attrs.format,
+			attrs.stride,
+			std::move( pBackendFb ) );
+	}
+
+	return nullptr;
+}
+
+dev_t vulkan_get_drm_device_id( void )
+{
+	int fd = g_device.drmRenderFd();
+	if ( fd >= 0 )
+	{
+		struct stat st = {};
+		if ( fstat( fd, &st ) == 0 )
+			return st.st_rdev;
+	}
+	return g_device.hasDrmPrimaryDevId() ? g_device.primaryDevId() : 0;
 }

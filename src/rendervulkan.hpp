@@ -21,9 +21,18 @@
 #include "gamescope_shared.h"
 #include "backend.h"
 
+#include <Lilypad/DRM/DrmModifierProvider.h>
+#include <Lilypad/DRM/ShmFormatProvider.h>
+
 #include "shaders/descriptor_set_constants.h"
 
 class CVulkanCmdBuffer;
+
+namespace lilypad
+{
+	struct DmabufAttributes;
+	class WlBuffer;
+}
 
 // 1: Fade Plane (Fade outs between switching focus)
 // 2: Video Underlay (The actual video)
@@ -74,23 +83,11 @@ enum EStreamColorspace : int
 
 #include "wlr_begin.hpp"
 #include <wlr/render/dmabuf.h>
-#include <wlr/render/interface.h>
 #include "wlr_end.hpp"
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <drm_fourcc.h>
-
-struct VulkanRenderer_t
-{
-	struct wlr_renderer base;
-};
-
-struct VulkanWlrTexture_t
-{
-	struct wlr_texture base;
-	struct wlr_buffer *buf;
-};
 
 inline VkFormat ToSrgbVulkanFormat( VkFormat format )
 {
@@ -474,7 +471,6 @@ bool vulkan_make_output();
 
 gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wlr_dmabuf_attributes *pDMA, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb );
 gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_bits( uint32_t width, uint32_t height, uint32_t contentWidth, uint32_t contentHeight, uint32_t drmFormat, CVulkanTexture::createFlags texCreateFlags, void *bits );
-gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb );
 
 std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride = nullptr, bool increment = true, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer = nullptr );
 void vulkan_wait( uint64_t ulSeqNo, bool bReset );
@@ -503,7 +499,11 @@ gamescope::Rc<CVulkanTexture> vulkan_get_hacky_blank_texture();
 
 std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, gamescope::Rc<CVulkanTexture> pYUVOutTexture );
 
-struct wlr_renderer *vulkan_renderer_create( void );
+lilypad::Rc<lilypad::IDrmModifierProvider> vulkan_get_drm_modifier_provider( void );
+lilypad::Rc<lilypad::IShmFormatProvider> vulkan_get_shm_format_provider( void );
+bool vulkan_dmabuf_from_lilypad( const lilypad::DmabufAttributes &src, struct wlr_dmabuf_attributes &dst );
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_lilypad_buffer( lilypad::WlBuffer *buf, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb );
+dev_t vulkan_get_drm_device_id( void );
 
 using mat3x4 = std::array<std::array<float, 4>, 3>;
 

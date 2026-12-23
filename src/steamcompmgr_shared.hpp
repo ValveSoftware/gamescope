@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <variant>
 #include <string>
 #include <utility>
@@ -10,8 +11,16 @@
 #include "Timeline.h"
 #include "gamescope-control-protocol.h"
 
+namespace lilypad
+{
+	class WlSurface;
+	class XdgSurface;
+	class WlrLayerSurfaceV1;
+}
+
 struct commit_t;
 struct wlserver_vk_swapchain_feedback;
+struct WlserverXdgSurfaceCallbacks;
 class CVulkanTexture;
 
 struct PooledImage_t
@@ -24,10 +33,10 @@ struct PooledImage_t
 
 struct wlserver_x11_surface_info
 {
-	std::atomic<struct wlr_surface *> override_surface;
-	std::atomic<struct wlr_surface *> main_surface;
+	std::atomic<lilypad::WlSurface *> override_surface;
+	std::atomic<lilypad::WlSurface *> main_surface;
 
-	struct wlr_surface *current_surface() const
+	lilypad::WlSurface *current_surface() const
 	{
 		if ( override_surface )
 			return override_surface;
@@ -45,16 +54,16 @@ struct wlserver_x11_surface_info
 // wayland-y window (not xwayland)
 struct wlserver_xdg_surface_info
 {
-	std::atomic<struct wlr_surface *> main_surface;
+	std::atomic<lilypad::WlSurface *> main_surface;
 
-	struct wlr_surface *current_surface()
+	lilypad::WlSurface *current_surface()
 	{
 		return main_surface;
 	}
 
 	// owned by wlserver
-	struct wlr_xdg_surface *xdg_surface = nullptr;
-	struct wlr_layer_surface_v1 *layer_surface = nullptr;
+	lilypad::XdgSurface *xdg_surface = nullptr;
+	lilypad::WlrLayerSurfaceV1 *layer_surface = nullptr;
 	steamcompmgr_win_t *win = nullptr;
 	uint32_t uLayerConfiguredWidth = 0;
 	uint32_t uLayerConfiguredHeight = 0;
@@ -68,16 +77,7 @@ struct wlserver_xdg_surface_info
 	std::atomic<int32_t> nBufferWidth = { 0 };
 	std::atomic<int32_t> nBufferHeight = { 0 };
 
-	struct wl_list link;
-
-	struct wl_listener map;
-	struct wl_listener unmap;
-	struct wl_listener destroy;
-
-	bool bToplevelListeners = false;
-	struct wl_listener request_maximize;
-	struct wl_listener request_fullscreen;
-	struct wl_listener toplevel_destroy;
+	WlserverXdgSurfaceCallbacks *callbacks = nullptr;
 };
 
 
@@ -253,7 +253,7 @@ struct steamcompmgr_win_t {
 			return ~(0u);
 	}
 
-	wlr_surface *main_surface() const
+	lilypad::WlSurface *main_surface() const
 	{
 		if (type == steamcompmgr_win_type_t::XWAYLAND)
 			return xwayland().surface.main_surface;
@@ -263,7 +263,7 @@ struct steamcompmgr_win_t {
 			return nullptr;
 	}
 
-	wlr_surface *current_surface() const
+	lilypad::WlSurface *current_surface() const
 	{
 		if (type == steamcompmgr_win_type_t::XWAYLAND)
 			return xwayland().surface.current_surface();
@@ -271,7 +271,7 @@ struct steamcompmgr_win_t {
 		return main_surface();
 	}
 
-	wlr_surface *override_surface() const
+	lilypad::WlSurface *override_surface() const
 	{
 		if (type == steamcompmgr_win_type_t::XWAYLAND)
 			return xwayland().surface.override_surface;

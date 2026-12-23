@@ -6,6 +6,8 @@
 #include "main.hpp"
 #include "rendervulkan.hpp"
 
+#include <Lilypad/Wayland/Core/wl_buffer.h>
+
 class CVulkanTexture;
 
 struct UpscaledTexture_t
@@ -39,7 +41,7 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable
 
 	bool ShouldPreemptivelyUpscale( GamescopeUpscaleFilter eFilter, GamescopeUpscaleScaler eScaler );
 
-	struct wlr_buffer *buf = nullptr;
+	lilypad::Rc<lilypad::WlBuffer> buf;
 	gamescope::Rc<CVulkanTexture> vulkanTex;
 	std::optional<UpscaledTexture_t> upscaledTexture;
 
@@ -71,7 +73,7 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable
 	bool bOverrideContent = false;
 
 	uint64_t win_seq = 0;
-	struct wlr_surface *surf = nullptr;
+	lilypad::WlSurface *surf = nullptr;
 	std::vector<wlserver_presentation_feedback_ref> presentation_feedbacks;
 
 	gamescope::PresentTiming present_timing;
