@@ -623,6 +623,9 @@ struct VulkanOutput_t
 	// NIS and FSR
 	gamescope::PrivateRc<CVulkanTexture> tmpOutput;
 
+	// post reshade target
+	gamescope::OwningRc<CVulkanTexture> postOutput;
+
 	// NIS
 	gamescope::PrivateRc<CVulkanTexture> nisScalerImage;
 	gamescope::PrivateRc<CVulkanTexture> nisUsmImage;
