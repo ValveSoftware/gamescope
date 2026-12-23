@@ -32,6 +32,7 @@ static int g_nOutputHeightPts = 0;
 extern bool g_bForceHDR10OutputDebug;
 extern bool steamMode;
 extern bool g_bFirstFrame;
+extern bool g_bDisableClipboardSync;
 extern int g_nPreferredOutputWidth;
 extern int g_nPreferredOutputHeight;
 
@@ -684,6 +685,9 @@ namespace gamescope
 				case SDL_QUIT: return;
 				case SDL_CLIPBOARDUPDATE:
 				{
+					if ( g_bDisableClipboardSync )
+						break;
+
 					char *pClipBoard = SDL_GetClipboardText();
 					char *pPrimarySelection = SDL_GetPrimarySelectionText();
 
