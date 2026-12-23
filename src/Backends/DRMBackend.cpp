@@ -3443,6 +3443,7 @@ namespace gamescope
 		sol::optional<float> ofScriptMaxCLL, ofScriptMaxFALL, ofScriptMinCLL;
 
 		{
+#if HAVE_SCRIPTING
 			CScriptScopedLock script;
 
 			auto oKnownDisplay = script.Manager().Gamescope().Config.LookupDisplay( script, m_Mutable.szMakePNP, pProduct->product, m_Mutable.szModel, m_Mutable.szDataString );
@@ -3545,6 +3546,7 @@ namespace gamescope
 				}
 			}
 			else
+#endif
 			{
 				// Unknown display, see if there are any other refresh rates in the EDID we can get.
 				AddConnectorModesAsDynamicRefreshRates();
