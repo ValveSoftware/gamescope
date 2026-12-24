@@ -541,6 +541,7 @@ namespace gamescope
         void HandleKey( uint32_t uKey, bool bPressed );
         void RunHotkey( uint32_t uKey );
         void ReleaseHeldKeys();
+        void ReleaseHeldButtons();
 
         CWaylandBackend *m_pBackend = nullptr;
 
@@ -581,6 +582,7 @@ namespace gamescope
         std::atomic<std::shared_ptr<zwp_relative_pointer_v1>> m_pRelativePointer = nullptr;
         std::unordered_set<uint32_t> m_uScancodesHeld;
         std::unordered_set<uint32_t> m_uScancodesConsumed;
+        std::unordered_set<uint32_t> m_uButtonsHeld;
 
         std::unordered_map<int32_t, WaylandPlaneState> m_TouchPlaneStates;
 
@@ -3123,6 +3125,26 @@ namespace gamescope
         m_uScancodesConsumed.clear();
     }
 
+    void CWaylandInputThread::ReleaseHeldButtons()
+    {
+        if ( m_uButtonsHeld.empty() )
+            return;
+
+        std::vector<uint32_t> uButtons;
+        for ( uint32_t uButton : m_uButtonsHeld )
+            uButtons.push_back( uButton );
+        uint32_t uFakeTime = m_uFakeTimestamp + 1;
+        m_uFakeTimestamp += uButtons.size();
+
+        wlserver_emit( [uButtons = std::move( uButtons ), uFakeTime]() mutable
+        {
+            for ( uint32_t uButton : uButtons )
+                wlserver_mousebutton( uButton, false, uFakeTime++ );
+        } );
+
+        m_uButtonsHeld.clear();
+    }
+
     // Registry
 
     void CWaylandInputThread::Wayland_Registry_Global( wl_registry *pRegistry, uint32_t uName, const char *pInterface, uint32_t uVersion )
@@ -3148,6 +3170,10 @@ namespace gamescope
             {
                 wl_pointer_release( m_pPointer );
                 m_pPointer = nullptr;
+
+                m_bMouseEntered = false;
+                m_pCurrentCursorSurface = nullptr;
+                ReleaseHeldButtons();
             }
             else
             {
@@ -3208,6 +3234,9 @@ namespace gamescope
 		m_bMouseEntered = true;
 		m_uPointerEnterSerial = uSerial;
 
+		if ( !m_uButtonsHeld.empty() )
+			ReleaseHeldButtons();
+
 		Wayland_Pointer_Motion( pPointer, 0, fSurfaceX, fSurfaceY );
 	}
 	void CWaylandInputThread::Wayland_Pointer_Leave( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface )
@@ -3217,6 +3246,7 @@ namespace gamescope
 
 		m_pCurrentCursorSurface = nullptr;
 		m_bMouseEntered = false;
+		ReleaseHeldButtons();
 	}
 	void CWaylandInputThread::Wayland_Pointer_Motion( wl_pointer *pPointer, uint32_t uTime, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY )
 	{
@@ -3257,16 +3287,28 @@ namespace gamescope
     }
     void CWaylandInputThread::Wayland_Pointer_Button( wl_pointer *pPointer, uint32_t uSerial, uint32_t uTime, uint32_t uButton, uint32_t uState )
     {
-        // Ignore any pointer events for which the `enter` event surface didn't pass `IsGamescopeToplevel` (libdecor frame)
-        if ( !m_bMouseEntered )
-            return;
-        // Don't do any motion/movement stuff if we don't have kb focus
-        if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
-            return;
+        const bool bPressed = uState == WL_POINTER_BUTTON_STATE_PRESSED;
 
-        wlserver_emit( [uButton, bPress = uState == WL_POINTER_BUTTON_STATE_PRESSED, uFakeTime = ++m_uFakeTimestamp]
+        if ( bPressed )
         {
-            wlserver_mousebutton( uButton, bPress, uFakeTime );
+            // Ignore pointer presses for which the `enter` event surface didn't pass
+            // IsGamescopeToplevel (libdecor frame).
+            if ( !m_bMouseEntered )
+                return;
+            // Don't do any motion/movement stuff if we don't have kb focus
+            if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
+                return;
+            if ( !m_uButtonsHeld.insert( uButton ).second )
+                return;
+        }
+        else if ( m_uButtonsHeld.erase( uButton ) == 0 )
+        {
+            return;
+        }
+
+        wlserver_emit( [uButton, bPressed, uFakeTime = ++m_uFakeTimestamp]
+        {
+            wlserver_mousebutton( uButton, bPressed, uFakeTime );
         } );
     }
     void CWaylandInputThread::Wayland_Pointer_Axis( wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis, wl_fixed_t fValue )
