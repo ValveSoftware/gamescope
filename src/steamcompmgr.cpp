@@ -4073,7 +4073,6 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 						}
 					}
 
-					assert( HAVE_AVIF );
 #if HAVE_AVIF
 					avifResult avifResult = AVIF_RESULT_OK;
 
@@ -4147,6 +4146,8 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 
 					xwm_log.infof( "Screenshot saved to %s", oScreenshotInfo->szScreenshotPath.c_str() );
 					bScreenshotSuccess = true;
+#else
+					xwm_log.errorf( "Cannot save AVIF screenshot: gamescope was built without AVIF support" );
 #endif
 				}
 				else if (pScreenshotTexture->format() == VK_FORMAT_B8G8R8A8_UNORM)
