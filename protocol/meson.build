@@ -74,7 +74,9 @@ foreach xml : protocols
 		command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
 	)
 
-	if name == 'gamescope-swapchain'
+	if name == 'gamescope-control'
+		gamescope_control_server_header = server_header
+	elif name == 'gamescope-swapchain'
 		swapchain_server_header = server_header
 		swapchain_client_src = [code, client_header]
 	elif name == 'gamescope-limiter'

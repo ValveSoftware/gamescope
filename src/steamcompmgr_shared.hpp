@@ -343,7 +343,7 @@ namespace gamescope
 			char szTimeBuffer[ 1024 ];
 			time_t currentTime = time(0);
 			struct tm *pLocalTime = localtime( &currentTime );
-			strftime( szTimeBuffer, sizeof( szTimeBuffer ), bAVIF ? "/tmp/gamescope_%Y-%m-%d_%H-%M-%S.avif" : "/tmp/gamescope_%Y-%m-%d_%H-%M-%S.png", pLocalTime );
+			strftime( szTimeBuffer, sizeof( szTimeBuffer ), bAVIF && HAVE_AVIF ? "/tmp/gamescope_%Y-%m-%d_%H-%M-%S.avif" : "/tmp/gamescope_%Y-%m-%d_%H-%M-%S.png", pLocalTime );
 
 			TakeScreenshot( GamescopeScreenshotInfo
 			{
