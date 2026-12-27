@@ -364,12 +364,15 @@ std::shared_ptr<lut3d_t> LoadCubeLut( const char *pchFileName, bool &bRaisesBlac
 //
 // If the white points differ, this performs an absolute colorimetric match
 // Look luts are optional, but if specified applied in the sourceEOTF space
+// native defines the display colorimetry for the saturation blend target.
+// dest defines the output colorimetry used by both blend endpoints.
 
 template <uint32_t lutEdgeSize3d>
 void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
 	lut3d_t * pLut3d,
 	const displaycolorimetry_t & source, EOTF sourceEOTF,
 	const displaycolorimetry_t & dest,  EOTF destEOTF,
+	const displaycolorimetry_t & native,
 	const glm::vec2 & destVirtualWhite, EChromaticAdaptationMethod eMethod,
 	const colormapping_t & mapping, const nightmode_t & nightmode, const tonemapping_t & tonemapping,
 	const lut3d_t * pLook, float flGain );
@@ -378,9 +381,12 @@ void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
 	lut3d_t * pLut3d,                                                                                                   \
 	const displaycolorimetry_t & source, EOTF sourceEOTF,                                                               \
 	const displaycolorimetry_t & dest,  EOTF destEOTF,                                                                  \
+	const displaycolorimetry_t & native,                                                                               \
 	const glm::vec2 & destVirtualWhite, EChromaticAdaptationMethod eMethod,                                             \
 	const colormapping_t & mapping, const nightmode_t & nightmode, const tonemapping_t & tonemapping,                   \
 	const lut3d_t * pLook, float flGain )
+
+bool BIsPlausibleColorimetry( const displaycolorimetry_t & colorimetry );
 
 // Build colorimetry and a gamut mapping for the given SDR configuration
 // Note: the output colorimetry will use the native display's white point
@@ -390,6 +396,12 @@ void buildSDRColorimetry( displaycolorimetry_t * pColorimetry, colormapping_t *p
 
 // Build colorimetry and a gamut mapping for the given PQ configuration
 void buildPQColorimetry( displaycolorimetry_t * pColorimetry, colormapping_t *pMapping, const displaycolorimetry_t & nativeDisplayOutput );
+
+// The night mode factor of the bake as a gain on G2.2 encoded values, unity for any other EOTF pair.
+glm::vec3 calcScanoutGain( EOTF sourceEOTF, EOTF destEOTF, const nightmode_t & nightmode );
+
+// Whether the bake's shaper is the identity, so its 3D LUT alone applies to encoded values.
+bool BIsShaperIdentity( EOTF sourceEOTF, EOTF destEOTF, float flGain );
 
 // Colormetry helper functions for DRM, kindly taken from Weston:
 // https://gitlab.freedesktop.org/wayland/weston/-/blob/main/libweston/backend-drm/kms-color.c

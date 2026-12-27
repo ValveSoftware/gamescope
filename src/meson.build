@@ -13,7 +13,7 @@ dep_xi = dependency('xi')
 drm_dep = dependency('libdrm', version: '>= 2.4.113', required: get_option('drm_backend'))
 eis_dep = dependency('libeis-1.0', required : get_option('input_emulation'))
 
-wayland_server = dependency('wayland-server', version: '>=1.21')
+wayland_server = dependency('wayland-server', version: '>=1.23')
 xkbcommon = dependency('xkbcommon')
 thread_dep = dependency('threads')
 cap_dep = dependency('libcap', required: get_option('rt_cap'))
@@ -22,17 +22,27 @@ sdl2_dep = dependency('SDL2', required: get_option('sdl2_backend'))
 avif_dep = dependency('libavif', version: '>=1.0.0', required: get_option('avif_screenshots'))
 pixman_dep = dependency('pixman-1')
 udev_dep = dependency('libudev')
+systemd_dep = dependency('libsystemd', required: false)
 
 wlroots_dep = dependency(
   'wlroots-0.20',
   version: ['>= 0.20.0', '< 0.21.0'],
   fallback: 'wlroots',
-  default_options: ['default_library=static', 'examples=false', 'xwayland=enabled', 'backends=libinput', 'renderers=[]', 'allocators=[]', 'session=enabled'],
+  default_options: [
+    'default_library=static',
+    'examples=false',
+    'xwayland=enabled',
+    'backends=libinput',
+    'renderers=[]',
+    'allocators=[]',
+    'session=enabled',
+    'werror=false',
+  ],
 )
 
 displayinfo_dep = dependency(
   'libdisplay-info',
-  version: ['>= 0.0.0', '< 0.5.0'],
+  version: ['>= 0.4.0', '< 0.5.0'],
   fallback: 'libdisplay-info',
   default_options: ['default_library=static'],
 )
@@ -69,6 +79,8 @@ shader_src = [
   'shaders/cs_gaussian_blur_horizontal.comp',
   'shaders/cs_nis.comp',
   'shaders/cs_nis_fp16.comp',
+  'shaders/cs_nis_hdr_linear.comp',
+  'shaders/cs_nis_hdr_linear_fp16.comp',
   'shaders/cs_rgb_to_nv12.comp',
   'shaders/cs_sgsr.comp',
 ]
@@ -126,6 +138,22 @@ src = [
   'LibInputHandler.cpp',
 ]
 
+# Lilypad's sources are copied as they are, and count on its precompiled header.
+lilypad_cpp_args = ['-DLILYPAD_MINIMAL']
+# Set per target, as a changed project default never reaches a configured build directory.
+lilypad_cpp_std = ['cpp_std=c++23']
+lib_lilypad = static_library(
+  'lilypad',
+  ['Lilypad/Core/Convar.cpp', 'Lilypad/Core/Log.cpp'],
+  cpp_args: lilypad_cpp_args + ['-include', 'Lilypad/Core/Pch.h'],
+  override_options: lilypad_cpp_std,
+)
+lilypad_dep = declare_dependency(
+  link_whole: lib_lilypad,
+  compile_args: lilypad_cpp_args,
+  include_directories: include_directories('.'),
+)
+
 luajit_dep = dependency( 'luajit' )
 libinput_dep = dependency('libinput', required: true)
 
@@ -148,6 +176,7 @@ if sdl2_dep.found()
   src += 'Backends/SDLBackend.cpp'
 endif
 
+gamescope_cpp_args += '-DHAVE_SYSTEMD=@0@'.format(systemd_dep.found().to_int())
 gamescope_cpp_args += '-DHAVE_DRM=@0@'.format(drm_dep.found().to_int())
 gamescope_cpp_args += '-DHAVE_SDL2=@0@'.format(sdl2_dep.found().to_int())
 gamescope_cpp_args += '-DHAVE_AVIF=@0@'.format(avif_dep.found().to_int())
@@ -161,6 +190,10 @@ src += protocols_client_src
 
 if pipewire_dep.found()
   src += 'pipewire.cpp'
+endif
+
+if systemd_dep.found()
+  src += 'logind_sleep.cpp'
 endif
 
 if openvr_dep.found()
@@ -200,10 +233,12 @@ gamescope_version = configure_file(
       xkbcommon, thread_dep, sdl2_dep, wlroots_dep,
       vulkan_dep, liftoff_dep, dep_xtst, dep_xmu, cap_dep, epoll_dep, pipewire_dep, librt_dep,
       stb_dep, displayinfo_dep, openvr_dep, dep_xcursor, avif_dep, dep_xi,
-      libdecor_dep, eis_dep, luajit_dep, libinput_dep, pixman_dep, udev_dep,
+      libdecor_dep, eis_dep, luajit_dep, libinput_dep, pixman_dep, udev_dep, systemd_dep,
+      lilypad_dep,
     ],
     install: true,
     cpp_args: gamescope_cpp_args,
+    override_options: lilypad_cpp_std,
   )
 
 gamescope_core_src = [

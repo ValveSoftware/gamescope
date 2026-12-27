@@ -670,10 +670,15 @@ inline T calcLinearToEOTF( const T & input, EOTF eotf, const tonemapping_t & ton
 
 bool g_bUseSourceEOTFForShaper = false;
 
+bool BIsShaperIdentity( EOTF sourceEOTF, EOTF destEOTF, float flGain )
+{
+    return sourceEOTF == destEOTF && flGain == 1.f;
+}
+
 template <typename T>
 inline T applyShaper( const T & input, EOTF source, EOTF dest, const tonemapping_t & tonemapping, float flGain )
 {
-    if ( ( source == dest && flGain == 1.f ) || !tonemapping.bUseShaper )
+    if ( BIsShaperIdentity( source, dest, flGain ) || !tonemapping.bUseShaper )
     {
         return input;
     }
@@ -686,11 +691,20 @@ inline T applyShaper( const T & input, EOTF source, EOTF dest, const tonemapping
 
 bool g_bHuePreservationWhenClipping = false;
 
+inline glm::vec3 calcNightModeMult( const nightmode_t & nightmode )
+{
+    // amount and saturation are overdetermined but we separate the two as they conceptually represent
+    // different quantities, and this preserves forwards algorithmic compatibility
+    glm::vec3 nightModeMultHSV( nightmode.hue, clamp01( nightmode.saturation * nightmode.amount ), 1.f );
+    return hsv_to_rgb( nightModeMultHSV );
+}
+
 template <uint32_t lutEdgeSize3d>
 void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
 	lut3d_t * pLut3d,
 	const displaycolorimetry_t & source, EOTF sourceEOTF,
 	const displaycolorimetry_t & dest,  EOTF destEOTF,
+    const displaycolorimetry_t & native,
     const glm::vec2 & destVirtualWhite, EChromaticAdaptationMethod eMethod,
     const colormapping_t & mapping, const nightmode_t & nightmode, const tonemapping_t & tonemapping,
     const lut3d_t * pLook, float flGain )
@@ -727,11 +741,13 @@ void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
         glm::mat3 xyz_from_source = normalised_primary_matrix( source.primaries, source.white, 1.f );
         glm::mat3 dest_from_source = dest_from_xyz * xyz_from_source; // XYZ scaling for white point adjustment
 
+        // Avoid roundoff when the output encoding is already native.
+        glm::mat3 dest_from_native( 1.f );
+        if ( native != dest )
+            dest_from_native = dest_from_xyz * normalised_primary_matrix( native.primaries, native.white, 1.f );
+
         // Precalc night mode scalars & digital gain
-        // amount and saturation are overdetermined but we separate the two as they conceptually represent
-        // different quantities, and this preserves forwards algorithmic compatibility
-        glm::vec3 nightModeMultHSV( nightmode.hue, clamp01( nightmode.saturation * nightmode.amount ), 1.f );
-        glm::vec3 vMultLinear = glm::pow( hsv_to_rgb( nightModeMultHSV ), glm::vec3( 2.2f ) );
+        glm::vec3 vMultLinear = glm::pow( calcNightModeMult( nightmode ), glm::vec3( 2.2f ) );
         vMultLinear = vMultLinear * flGain;
 
         // Calculate the virtual white point adaptation
@@ -794,7 +810,10 @@ void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
                     // float colorSaturation = rgb_to_hsv( sourceColor ).y;
                     float colorSaturation = rgb_to_hsv( sourceColorLinear ).y;
                     float amount = cfit( colorSaturation, mapping.blendEnableMinSat, mapping.blendEnableMaxSat, mapping.blendAmountMin, mapping.blendAmountMax );
-                    destColorLinear = glm::mix( destColorLinear, sourceColorLinear, amount );
+                    // Treat the original linear RGB values as native display RGB,
+                    // then convert to the output color space before blending.
+                    glm::vec3 nativeColorLinear = dest_from_native * sourceColorLinear;
+                    destColorLinear = glm::mix( destColorLinear, nativeColorLinear, amount );
 
                     // Apply linear Mult
                     destColorLinear = vMultLinear * destColorLinear;
@@ -826,6 +845,34 @@ void calcColorTransform( lut1d_t * pShaper, int nLutSize1d,
             }
         }
     }
+}
+
+glm::vec3 calcScanoutGain( EOTF sourceEOTF, EOTF destEOTF, const nightmode_t & nightmode )
+{
+    // The bake's 2.2 power on the factor cancels against its pure 2.2 decode and encode.
+    if ( sourceEOTF != EOTF_Gamma22 || destEOTF != EOTF_Gamma22 )
+        return glm::vec3( 1.f );
+
+    return calcNightModeMult( nightmode );
+}
+
+bool BIsPlausibleColorimetry( const displaycolorimetry_t & colorimetry )
+{
+    const auto & [ r, g, b ] = colorimetry.primaries;
+    const glm::vec2 & white = colorimetry.white;
+
+    auto isWhiteLeftOf = [&]( const glm::vec2 & from, const glm::vec2 & to )
+    {
+        const glm::vec2 edge = to - from;
+        const glm::vec2 toWhite = white - from;
+        return edge.x * toWhite.y - edge.y * toWhite.x > 0.f;
+    };
+
+    if ( !isWhiteLeftOf( r, g ) || !isWhiteLeftOf( g, b ) || !isWhiteLeftOf( b, r ) )
+        return false;
+
+    // Rotated primaries get this far because they keep the winding of correct ones.
+    return r.x > g.x && r.x > b.x && g.y > r.y && g.y > b.y;
 }
 
 bool BIsWideGamut( const displaycolorimetry_t & nativeDisplayOutput )

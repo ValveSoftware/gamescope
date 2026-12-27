@@ -1,6 +1,8 @@
 #pragma once
 
-#include "WaylandProtocol.h"
+#include <Lilypad/Core/Pch.h>
+#include <Lilypad/Wayland/Utils/WaylandProtocol.h>
+#include "WaylandDecls.h"
 
 #include "gamescope-limiter-protocol.h"
 
@@ -12,19 +14,19 @@ uint32_t wlserver_get_frame_limiter_state( void );
 namespace gamescope::WaylandServer
 {
 
-	class CGamescopeLimiter : public CWaylandResource
+	class CGamescopeLimiter : public WaylandResource
 	{
 	public:
 		WL_PROTO_DEFINE( gamescope_limiter, 1 );
 
-		CGamescopeLimiter( WaylandResourceDesc_t desc )
-			: CWaylandResource( desc )
+		CGamescopeLimiter( WaylandResourceDesc desc )
+			: WaylandResource( desc )
 		{
 			s_Limiters.push_back( this );
 			SendState( wlserver_get_frame_limiter_state() );
 		}
 
-		~CGamescopeLimiter()
+		void OnResourceDestroyed() override
 		{
 			std::erase_if( s_Limiters, [this]( CGamescopeLimiter *pLimiter ){ return pLimiter == this; } );
 		}
@@ -45,7 +47,7 @@ namespace gamescope::WaylandServer
 
 	const struct gamescope_limiter_interface CGamescopeLimiter::Implementation =
 	{
-		.destroy = WL_PROTO_DESTROY(),
+		WL_PROTO_DESTROY( destroy ),
 	};
 
 	std::vector<CGamescopeLimiter *> CGamescopeLimiter::s_Limiters;
