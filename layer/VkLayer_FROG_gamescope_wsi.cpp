@@ -1166,9 +1166,22 @@ namespace GamescopeWSILayer {
           !(canBypass || gamescopeSurface->canBypassXWayland(true)))
         return pDispatch.GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, selectedSurface, pSurfaceFormatCount, pSurfaceFormats);
 
+      std::vector<VkSurfaceFormatKHR> supportedFormats;
+      VkResult result = enumerateValues(
+        std::bind_front(&vkroots::VkPhysicalDeviceDispatch::GetPhysicalDeviceSurfaceFormatsKHR, &pDispatch),
+        supportedFormats, physicalDevice, surface);
+      if (result != VK_SUCCESS)
+        return result;
+
+      std::vector<VkSurfaceFormatKHR> extraFormats;
+      for (const auto &format : s_ExtraHDRSurfaceFormats) {
+        if (std::ranges::find(supportedFormats, format.format, &VkSurfaceFormatKHR::format) != supportedFormats.end())
+          extraFormats.push_back(format);
+      }
+
       return vkroots::append(
         std::bind_front(&vkroots::VkPhysicalDeviceDispatch::GetPhysicalDeviceSurfaceFormatsKHR, &pDispatch),
-        s_ExtraHDRSurfaceFormats,
+        extraFormats,
         pSurfaceFormatCount,
         pSurfaceFormats,
         physicalDevice,
@@ -1195,9 +1208,22 @@ namespace GamescopeWSILayer {
           !(canBypass || gamescopeSurface->canBypassXWayland(true)))
         return pDispatch.GetPhysicalDeviceSurfaceFormats2KHR(physicalDevice, &surfaceInfo, pSurfaceFormatCount, pSurfaceFormats);
 
+      std::vector<VkSurfaceFormatKHR> supportedFormats;
+      VkResult result = enumerateValues(
+        std::bind_front(&vkroots::VkPhysicalDeviceDispatch::GetPhysicalDeviceSurfaceFormatsKHR, &pDispatch),
+        supportedFormats, physicalDevice, pSurfaceInfo->surface);
+      if (result != VK_SUCCESS)
+        return result;
+
+      std::vector<VkSurfaceFormat2KHR> extraFormats;
+      for (const auto &format : s_ExtraHDRSurfaceFormat2s) {
+        if (std::ranges::find(supportedFormats, format.surfaceFormat.format, &VkSurfaceFormatKHR::format) != supportedFormats.end())
+          extraFormats.push_back(format);
+      }
+
       return vkroots::append(
         std::bind_front(&vkroots::VkPhysicalDeviceDispatch::GetPhysicalDeviceSurfaceFormats2KHR, &pDispatch),
-        s_ExtraHDRSurfaceFormat2s,
+        extraFormats,
         pSurfaceFormatCount,
         pSurfaceFormats,
         physicalDevice,
