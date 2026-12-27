@@ -189,7 +189,7 @@ static void request_buffer(struct pipewire_state *state)
 
 static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *buffer)
 {
-	gamescope::OwningRc<CVulkanTexture> &tex = buffer->texture;
+	gamescope::PrivateRc<CVulkanTexture> &tex = buffer->texture;
 	assert(tex != nullptr);
 
 	struct pw_buffer *pw_buffer = buffer->buffer;

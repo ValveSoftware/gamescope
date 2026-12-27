@@ -17,12 +17,11 @@
 #include <X11/extensions/XTest.h>
 #include <xkbcommon/xkbcommon.h>
 
-#include "WaylandServer/WaylandResource.h"
-#include "WaylandServer/WaylandProtocol.h"
 #include "WaylandServer/LinuxDrmSyncobj.h"
 #include "WaylandServer/Reshade.h"
 #include "WaylandServer/GamescopeActionBinding.h"
 #include "WaylandServer/GamescopeLimiter.h"
+#include <Lilypad/Wayland/Utils/WaylandDisplay.h>
 
 #include "wlr_begin.hpp"
 #include <wlr/backend.h>
@@ -116,7 +115,12 @@ wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf);
 
 static void wlserver_update_cursor_constraint();
 static void handle_pointer_constraint(struct wl_listener *listener, void *data);
-static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint );
+static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint, bool bWarpToHint = true );
+static struct wlr_pointer_constraint_v1 *wlserver_kb_focus_constraint();
+static void wlserver_refresh_pointer_target();
+static bool wlserver_is_pointer_overlay( struct wlr_surface *pSurface );
+static void wlserver_note_press( struct wlr_surface *pSurface );
+static void wlserver_update_pointer_focus( struct wlr_surface *surface, double sx, double sy );
 struct wlr_surface *wlserver_surface_to_main_surface( struct wlr_surface *pSurface );
 bool wlserver_process_hotkeys( wlr_keyboard *keyboard, uint32_t key, bool press );
 
@@ -227,6 +231,38 @@ void wlserver_xdg_commit( ResListEntry_t entry )
 	nudge_steamcompmgr();
 }
 
+static void wlserver_place_layer_surface( wlserver_xdg_surface_info *pInfo )
+{
+	struct wlr_layer_surface_v1 *pLayerSurface = pInfo->layer_surface;
+	auto [nSpaceWidth, nSpaceHeight] = wlserver_get_layer_space();
+	const auto &state = pLayerSurface->current;
+	uint32_t uWidth = state.desired_width ? state.desired_width : uint32_t( std::max<int32_t>( nSpaceWidth - state.margin.left - state.margin.right, 1 ) );
+	uint32_t uHeight = state.desired_height ? state.desired_height : uint32_t( std::max<int32_t>( nSpaceHeight - state.margin.top - state.margin.bottom, 1 ) );
+	// Unmapping resets the layer surface's configuration.
+	if ( pLayerSurface->initialized && ( pLayerSurface->initial_commit ||
+		 uWidth != pInfo->uLayerConfiguredWidth || uHeight != pInfo->uLayerConfiguredHeight ) )
+	{
+		wlr_layer_surface_v1_configure( pLayerSurface, uWidth, uHeight );
+		pInfo->uLayerConfiguredWidth = uWidth;
+		pInfo->uLayerConfiguredHeight = uHeight;
+	}
+
+	auto place = []( bool bStart, bool bEnd, int32_t nSpace, int32_t nSize, int32_t nMarginStart, int32_t nMarginEnd )
+	{
+		if ( bStart && !bEnd )
+			return nMarginStart;
+		if ( bEnd && !bStart )
+			return nSpace - nSize - nMarginEnd;
+		if ( bStart && bEnd )
+			return nMarginStart + ( nSpace - nMarginStart - nMarginEnd - nSize ) / 2;
+		return ( nSpace - nSize ) / 2;
+	};
+	pInfo->nLayerX = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+		nSpaceWidth, pLayerSurface->surface->current.width, state.margin.left, state.margin.right );
+	pInfo->nLayerY = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
+		nSpaceHeight, pLayerSurface->surface->current.height, state.margin.top, state.margin.bottom );
+}
+
 void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	wlr_surface->current.committed = 0;
 
@@ -235,15 +271,30 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 
 	if ( wlserver_xdg_surface_info )
 	{
-		if ( !wlserver_xdg_surface_info->bDoneConfigure )
+		wlserver_xdg_surface_info->nSurfaceWidth = wlr_surface->current.width;
+		wlserver_xdg_surface_info->nSurfaceHeight = wlr_surface->current.height;
+		wlserver_xdg_surface_info->nBufferWidth = wlr_surface->current.buffer_width;
+		wlserver_xdg_surface_info->nBufferHeight = wlr_surface->current.buffer_height;
+
+		if ( struct wlr_layer_surface_v1 *pLayerSurface = wlserver_xdg_surface_info->layer_surface )
 		{
-			if ( wlserver_xdg_surface_info->xdg_surface )
-				wlr_xdg_surface_schedule_configure( wlserver_xdg_surface_info->xdg_surface );
+			wlserver_place_layer_surface( wlserver_xdg_surface_info );
 
-			if ( wlserver_xdg_surface_info->layer_surface )
-				wlr_layer_surface_v1_configure( wlserver_xdg_surface_info->layer_surface, g_nNestedWidth, g_nNestedHeight );
+			uint32_t uInputFocusMode = 0;
+			if ( pLayerSurface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE )
+				uInputFocusMode = 1;
+			else if ( pLayerSurface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND )
+				uInputFocusMode = 2;
 
-			wlserver_xdg_surface_info->bDoneConfigure = true;
+			if ( wlserver_xdg_surface_info->uLayerInputFocusMode.exchange( uInputFocusMode ) != uInputFocusMode )
+				MakeFocusDirty();
+			// A later on-demand request needs a new click.
+			if ( uInputFocusMode != 2 && wlserver.clicked_overlay == wlr_surface )
+				wlserver.clicked_overlay = nullptr;
+
+			// The input region may have moved under a still cursor.
+			if ( wlserver_is_pointer_overlay( wlr_surface ) )
+				wlserver_refresh_pointer_target();
 		}
 	}
 
@@ -251,10 +302,10 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	// Mutter and Weston have forward progress on the frame callback in this situation,
 	// so let the commit go through. It will be duplication-eliminated later.
 
-	// Popups must be configured before they are mapped, which wlroots doesn't do.
+	// wlroots doesn't configure xdg surfaces again before a re-map.
 	if ( struct wlr_xdg_surface *xdg_surface = wlr_xdg_surface_try_from_wlr_surface( wlr_surface ) )
 	{
-		if ( xdg_surface->initial_commit && xdg_surface->role != WLR_XDG_SURFACE_ROLE_TOPLEVEL )
+		if ( xdg_surface->initial_commit )
 			wlr_xdg_surface_schedule_configure( xdg_surface );
 	}
 
@@ -381,7 +432,7 @@ static void wlserver_handle_key(struct wl_listener *listener, void *data)
 
 static void wlserver_perform_rel_pointer_motion(double unaccel_dx, double unaccel_dy)
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	wlr_relative_pointer_manager_v1_send_relative_motion( wlserver.relative_pointer_manager, wlserver.wlr.seat, 0, unaccel_dx, unaccel_dy, unaccel_dx, unaccel_dy );
 }
@@ -418,8 +469,12 @@ static void wlserver_handle_pointer_button(struct wl_listener *listener, void *d
 	struct wlserver_pointer *pointer = wl_container_of( listener, pointer, button );
 	struct wlr_pointer_button_event *event = (struct wlr_pointer_button_event *) data;
 
+	if ( event->state == WL_POINTER_BUTTON_STATE_PRESSED )
+		wlserver_note_press( wlserver.wlr.seat->pointer_state.focused_surface );
 	wlr_seat_pointer_notify_button( wlserver.wlr.seat, event->time_msec, event->button, event->state );
 	wlserver_drag_anchor_release();
+	if ( event->state == WL_POINTER_BUTTON_STATE_RELEASED )
+		wlserver_refresh_pointer_target();
 }
 
 static void wlserver_handle_pointer_axis(struct wl_listener *listener, void *data)
@@ -461,7 +516,7 @@ static void wlserver_touch_associate_connector(struct wlserver_touch *touch)
 	if (touch->connector != nullptr) return;
 
 	// Heuristic to associate a monitor to a touch input device:
-	//  - if a touchscreen's bus is I²C, it can very likely be associated to an internal monitor.
+	//  - if a touchscreen's bus is I²C or SPI, it can very likely be associated to an internal monitor.
 	//  - if its bus is USB, it can be associated to an external monitor.
 	// This isn't perfect, but we can't rely on the physical sizes reported by both devices,
 	// because it's not uncommon for touchscreens to report wildly incorrect sizes.
@@ -472,7 +527,7 @@ static void wlserver_touch_associate_connector(struct wlserver_touch *touch)
 	while (parent) {
 		const char *subsystem = udev_device_get_subsystem(parent);
 		if (subsystem) {
-			if (strcmp( subsystem, "i2c" ) == 0) {
+			if (strcmp( subsystem, "i2c" ) == 0 || strcmp( subsystem, "spi" ) == 0) {
 				connector = GetBackend()->GetConnector(gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL);
 				break;
 			} else if (strcmp( subsystem, "usb" ) == 0) {
@@ -749,6 +804,10 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 		wlserver.kb_focus_surface = nullptr;
 
 	wlserver.current_dropdown_surfaces.erase( surf->wlr );
+	if ( std::erase( wlserver.pointer_overlays, surf->wlr ) )
+		wlserver_refresh_pointer_target();
+	if ( wlserver.clicked_overlay == surf->wlr )
+		wlserver.clicked_overlay = nullptr;
 
 	for (auto it = g_PendingCommits.begin(); it != g_PendingCommits.end();)
 	{
@@ -828,7 +887,16 @@ void gamescope_xwayland_server_t::destroy_content_override( struct wlserver_cont
 	{
 		wlserver_wl_surface_info *wl_surface_info = get_wl_surface_info( co->surface );
 		if ( wl_surface_info )
-			wl_surface_info->x11_surface = nullptr;
+		{
+			wlserver_x11_surface_info *x11_surface = wl_surface_info->x11_surface;
+			if ( x11_surface && x11_surface->xwayland_server == co->server && x11_surface->x11_id == co->x11_window )
+			{
+				if ( x11_surface->override_surface == co->surface )
+					x11_surface->override_surface = nullptr;
+				if ( x11_surface->main_surface != co->surface )
+					wl_surface_info->x11_surface = nullptr;
+			}
+		}
 	}
 
 	if ( co->gamescope_swapchain )
@@ -844,12 +912,12 @@ void gamescope_xwayland_server_t::destroy_content_override( struct wlserver_x11_
 #ifdef GAMESCOPE_SWAPCHAIN_DEBUG
 	wl_log.infof( "destroy_content_override LOOKUP: x11_surface: %p x11_window: 0x%x surf: %p", x11_surface, x11_surface->x11_id, surf );
 #endif
+	if ( x11_surface->override_surface == surf )
+		x11_surface->override_surface = nullptr;
+
 	auto iter = content_overrides.find( x11_surface->x11_id );
 	if (iter == content_overrides.end())
 		return;
-
-	if ( x11_surface->override_surface == surf )
-		x11_surface->override_surface = nullptr;
 
 	struct wlserver_content_override *co = iter->second;
 
@@ -857,9 +925,11 @@ void gamescope_xwayland_server_t::destroy_content_override( struct wlserver_x11_
 	wl_log.infof( "destroy_content_override LOOKUP FOUND: x11_surface: %p x11_window: 0x%x surf: %p co: %p co->surface: %p", x11_surface, x11_surface->x11_id, surf, co, co->surface );
 #endif
 
-	co->gamescope_swapchain = nullptr;
 	if (co->surface == surf)
+	{
+		co->gamescope_swapchain = nullptr;
 		destroy_content_override(iter->second);
+	}
 }
 
 void gamescope_xwayland_server_t::clear_content_override_swapchain( struct wl_resource *gamescope_swapchain_resource )
@@ -1291,7 +1361,7 @@ static void create_gamescope_swapchain_factory_v2( void )
 // gamescope_limiter
 ////////////////////////
 
-// Written from the steamcompmgr thread, sent from under the wlserver lock.
+// Written from the steamcompmgr thread, sent on the Wayland thread.
 static std::atomic<uint32_t> s_uFrameLimiterState = { 0 };
 static std::atomic<bool> s_bFrameLimiterStateDirty = { false };
 
@@ -1313,13 +1383,14 @@ void wlserver_flush_frame_limiter_state( void )
 	if ( !s_bFrameLimiterStateDirty.exchange( false ) )
 		return;
 
-	wlserver_lock();
-	uint32_t uState = s_uFrameLimiterState;
-	for ( CGamescopeLimiter *pLimiter : CGamescopeLimiter::GetLimiters() )
+	wlserver_emit( []
 	{
-		pLimiter->SendState( uState );
-	}
-	wlserver_unlock();
+		uint32_t uState = s_uFrameLimiterState;
+		for ( CGamescopeLimiter *pLimiter : CGamescopeLimiter::GetLimiters() )
+		{
+			pLimiter->SendState( uState );
+		}
+	} );
 }
 
 
@@ -1509,13 +1580,13 @@ static void gamescope_control_handle_destroy( struct wl_client *client, struct w
 
 static void gamescope_control_request_app_performance_stats( struct wl_client *client, struct wl_resource *resource, uint32_t app_id )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 	wlserver.app_perf_requests[ app_id ].push_back( resource );
 }
 
 void wlserver_app_presented( uint32_t app_id, uint64_t frametime_ns )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	auto it = wlserver.app_perf_requests.find( app_id );
 	if ( it == wlserver.app_perf_requests.end() )
@@ -1578,7 +1649,7 @@ static uint32_t get_conn_display_info_flags()
 
 void wlserver_send_gamescope_control( wl_resource *control )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	gamescope::IBackendConnector *pConn = GetBackend()->GetCurrentConnector();
 	if ( !pConn )
@@ -1668,7 +1739,7 @@ static void gamescope_private_bind( struct wl_client *client, void *data, uint32
 	struct wl_resource *resource = wl_resource_create( client, &gamescope_private_interface, version, id );
 	console_log.m_LoggingListeners[(uintptr_t)resource] = [ resource ]( LogPriority ePriority, std::string_view psvScope, std::string_view psvText )
 	{
-		if ( !wlserver_is_lock_held() )
+		if ( !wlserver_is_command_thread() )
 			return;
 		
 		// Can't send a length with string on Wayland api currently... :(
@@ -1811,7 +1882,7 @@ void wlserver_presentation_feedback_discard( std::vector<wlserver_presentation_f
 
 void wlserver_present_timing_report( gamescope::PresentTiming &timing, uint64_t queue_end, uint64_t dequeued, uint64_t pixel_out, uint64_t earliest_present_time, uint64_t earliest_latch_time )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 	auto serial = std::exchange( timing.serial, std::nullopt );
 	if ( !serial || !timing.route || !timing.route->resource )
 		return;
@@ -1942,15 +2013,29 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
 	return server && server->get_output() == output;
 }
 
-bool wlsession_init( void ) {
-	static bool s_bInitted = false;
-	if ( s_bInitted )
-		return true;
+void wlserver_emit( std::function<void()> func )
+{
+	wlserver.wayland_display->Emit( std::move( func ) );
+}
 
-	wlr_log_init(WLR_DEBUG, handle_wlr_log);
+void wlserver_emit_and_wait( std::function<void()> func )
+{
+	wlserver.wayland_display->EmitAndWait( std::move( func ) );
+}
 
-	wlserver.display = wl_display_create();
-	wlserver.event_loop = wl_display_get_event_loop( wlserver.display );
+bool wlserver_is_command_thread(void)
+{
+	return wlserver.wayland_display->IsCommandThread();
+}
+
+static void wlserver_destroy_display()
+{
+	wlserver.wayland_display->Destroy();
+	wlserver.display = nullptr;
+	wlserver.event_loop = nullptr;
+}
+
+static bool wlsession_create( void ) {
 	wlserver.wlr.headless_backend = wlr_headless_backend_create( wlserver.event_loop );
 
 	wl_display_set_global_filter(wlserver.display, filter_global, nullptr);
@@ -1962,10 +2047,7 @@ bool wlsession_init( void ) {
 
 #if HAVE_SESSION
 	if ( !GetBackend()->IsSessionBased() )
-	{
-		s_bInitted = true;
 		return true;
-	}
 
 	wlserver.wlr.session = wlr_session_create( wlserver.event_loop );
 	if ( wlserver.wlr.session == nullptr )
@@ -1978,9 +2060,23 @@ bool wlsession_init( void ) {
 	wl_signal_add( &wlserver.wlr.session->events.active, &wlserver.session_active );
 #endif
 
-	s_bInitted = true;
-
 	return true;
+}
+
+bool wlsession_init( void ) {
+	static bool s_bInitted = false;
+	if ( s_bInitted )
+		return true;
+
+	wlr_log_init(WLR_DEBUG, handle_wlr_log);
+
+	wlserver.wayland_display = new lilypad::WaylandDisplay;
+	wlserver.display = wlserver.wayland_display->GetWlDisplay();
+	wlserver.event_loop = wlserver.wayland_display->GetEventLoop();
+	wlserver_emit( [] { pthread_setname_np( pthread_self(), "gamescope-wlcmd" ); } );
+	wlserver_emit_and_wait( [] { s_bInitted = wlsession_create(); } );
+
+	return s_bInitted;
 }
 
 #if HAVE_SESSION
@@ -1993,7 +2089,7 @@ static void kms_device_handle_change( struct wl_listener *listener, void *data )
 	nudge_steamcompmgr();
 }
 
-int wlsession_open_kms( const char *device_name ) {
+static int wlsession_open_kms_device( const char *device_name ) {
 	if ( device_name != nullptr )
 	{
 		wlserver.wlr.device = wlr_session_open_file( wlserver.wlr.session, device_name );
@@ -2021,17 +2117,23 @@ int wlsession_open_kms( const char *device_name ) {
 	return wlserver.wlr.device->fd;
 }
 
+int wlsession_open_kms( const char *device_name ) {
+	int nFd = -1;
+	wlserver_emit_and_wait( [&] { nFd = wlsession_open_kms_device( device_name ); } );
+	return nFd;
+}
+
 void wlsession_close_kms()
 {
-	// The session's libseat and udev events are dispatched under this lock.
-	wlserver_lock();
-	if ( wlserver.wlr.device )
+	wlserver_emit_and_wait( []
 	{
-		wl_list_remove( &wlserver.wlr.device_change_listener.link );
-	}
-	wlr_session_close_file( wlserver.wlr.session, wlserver.wlr.device );
-	wlserver.wlr.device = nullptr;
-	wlserver_unlock();
+		if ( wlserver.wlr.device )
+		{
+			wl_list_remove( &wlserver.wlr.device_change_listener.link );
+		}
+		wlr_session_close_file( wlserver.wlr.session, wlserver.wlr.device );
+		wlserver.wlr.device = nullptr;
+	} );
 }
 
 #endif
@@ -2141,6 +2243,15 @@ static void xdg_surface_unmap(struct wl_listener *listener, void *data) {
 
 	info->mapped = false;
 	wlserver.xdg_dirty = true;
+
+	// The focus pass skips unmapped overlays and won't release their input.
+	struct wlr_surface *pSurface = info->main_surface;
+	if ( pSurface && pSurface == wlserver.kb_focus_surface )
+		wlserver_release_layer_keyboard_focus();
+	if ( pSurface && pSurface == wlserver.clicked_overlay )
+		wlserver.clicked_overlay = nullptr;
+	if ( pSurface && std::erase( wlserver.pointer_overlays, pSurface ) )
+		wlserver_refresh_pointer_target();
 }
 
 static void waylandy_surface_destroy(struct wl_listener *listener, void *data) {
@@ -2304,6 +2415,7 @@ void layer_shell_surface_new(struct wl_listener *listener, void *data)
 	surface_info->layer_surface = layer_surface;
 
 	surface_info->win->isExternalOverlay = true;
+	wl_client_get_credentials( wl_resource_get_client( layer_surface->resource ), &surface_info->win->pid, nullptr, nullptr );
 }
 
 #if HAVE_LIBEIS
@@ -2324,18 +2436,31 @@ gamescope::ConVar<int> cv_keyboard_repeat_delay( "keyboard_repeat_delay", 600,
 	"Keyboard repeat delay (milliseconds)",
 	[]( gamescope::ConVar<int> & ) { wlserver_update_keyboard_repeat(); } );
 
+static void wlserver_apply_keyboard_repeat( int rate, int delay )
+{
+	assert( wlserver_is_command_thread() );
+
+	if ( !wlserver.keyboard_group )
+		return;
+
+	wlr_keyboard_set_repeat_info( &wlserver.keyboard_group->keyboard, rate, delay );
+	if ( wlserver.wlr.virtual_keyboard_device )
+		wlr_keyboard_set_repeat_info( wlserver.wlr.virtual_keyboard_device, rate, delay );
+}
+
 static void wlserver_update_keyboard_repeat()
 {
-	if ( s_bUpdatingHostKeyboardRepeat || !wlserver.keyboard_group )
+	if ( s_bUpdatingHostKeyboardRepeat || !wlserver.wayland_display )
 		return;
 
 	int rate = std::clamp( (int)cv_keyboard_repeat_rate, 0, 1000 );
 	int delay = ( rate > 0 ) ? std::clamp( (int)cv_keyboard_repeat_delay, 50, 10000 )
 	                         : std::clamp( (int)cv_keyboard_repeat_delay, 0, 10000 );
 
-	wlr_keyboard_set_repeat_info( &wlserver.keyboard_group->keyboard, rate, delay );
-	if ( wlserver.wlr.virtual_keyboard_device )
-		wlr_keyboard_set_repeat_info( wlserver.wlr.virtual_keyboard_device, rate, delay );
+	if ( wlserver_is_command_thread() )
+		wlserver_apply_keyboard_repeat( rate, delay );
+	else
+		wlserver_emit( [rate, delay] { wlserver_apply_keyboard_repeat( rate, delay ); } );
 }
 
 // Steam pushes the user's keyboard layout in here, as nothing in the session
@@ -2408,14 +2533,14 @@ static void wlserver_update_keymap()
 
 void wlserver_set_keyboard_layout( const char *pszLayout )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	cv_xkb_layout = std::string{ pszLayout };
 }
 
 void wlserver_set_keyboard_repeat_info( int32_t nRate, int32_t nDelay )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	const bool bRateChanged = nRate >= 0 && !g_bCustomRepeatRateSet && (int)cv_keyboard_repeat_rate != nRate;
 	const bool bDelayChanged = nDelay >= 0 && !g_bCustomRepeatDelaySet && (int)cv_keyboard_repeat_delay != nDelay;
@@ -2448,7 +2573,7 @@ static const char *const s_pszClipboardTextMimeTypes[] =
 static constexpr size_t k_uMaxClipboardSize = 16 * 1024 * 1024;
 
 // Text of the selection that is currently set on the seat, as far as we know.
-// Protected by the wlserver lock.
+// Only touched on the Wayland thread.
 static std::string s_sWaylandClipboard;
 
 struct wlserver_clipboard_source : wlr_data_source
@@ -2579,31 +2704,30 @@ void wlserver_set_clipboard( const std::string &sContents )
 	if ( sContents.empty() )
 		return;
 
-	wlserver_lock();
-
-	if ( wlserver.wlr.seat && ( !wlserver.wlr.seat->selection_source || sContents != s_sWaylandClipboard ) )
+	wlserver_emit( [sContents]
 	{
-		// Ours supersedes a client copy that is still being read or waiting on steamcompmgr.
-		if ( s_pClipboardRead )
-			wlserver_clipboard_read_finish( s_pClipboardRead, false );
-		gamescope_set_selection_from_wayland( nullptr );
-
-		wlserver_clipboard_source *pSource = new wlserver_clipboard_source;
-		wlr_data_source_init( pSource, &s_ClipboardSourceImpl );
-		pSource->pContents = std::make_shared<const std::string>( sContents );
-
-		for ( const char *pszMimeType : s_pszClipboardTextMimeTypes )
+		if ( wlserver.wlr.seat && ( !wlserver.wlr.seat->selection_source || sContents != s_sWaylandClipboard ) )
 		{
-			char **ppMimeType = (char **) wl_array_add( &pSource->mime_types, sizeof( char * ) );
-			if ( ppMimeType )
-				*ppMimeType = strdup( pszMimeType );
+			// Ours supersedes a client copy that is still being read or waiting on steamcompmgr.
+			if ( s_pClipboardRead )
+				wlserver_clipboard_read_finish( s_pClipboardRead, false );
+			gamescope_set_selection_from_wayland( nullptr );
+
+			wlserver_clipboard_source *pSource = new wlserver_clipboard_source;
+			wlr_data_source_init( pSource, &s_ClipboardSourceImpl );
+			pSource->pContents = std::make_shared<const std::string>( sContents );
+
+			for ( const char *pszMimeType : s_pszClipboardTextMimeTypes )
+			{
+				char **ppMimeType = (char **) wl_array_add( &pSource->mime_types, sizeof( char * ) );
+				if ( ppMimeType )
+					*ppMimeType = strdup( pszMimeType );
+			}
+
+			s_sWaylandClipboard = sContents;
+			wlr_seat_set_selection( wlserver.wlr.seat, pSource, wl_display_next_serial( wlserver.display ) );
 		}
-
-		s_sWaylandClipboard = sContents;
-		wlr_seat_set_selection( wlserver.wlr.seat, pSource, wl_display_next_serial( wlserver.display ) );
-	}
-
-	wlserver_unlock();
+	} );
 }
 
 static int wlserver_clipboard_read_handle( int nFd, uint32_t uMask, void *pData )
@@ -2638,6 +2762,141 @@ static int wlserver_clipboard_read_handle( int nFd, uint32_t uMask, void *pData 
 }
 
 static struct wl_listener s_RequestSetSelectionListener;
+
+// Xwayland cursors use XFixes instead of this state.
+static struct
+{
+	struct wl_client *pClient = nullptr;
+	struct wlr_surface *pSurface = nullptr;
+	int32_t nHotspotX = 0;
+	int32_t nHotspotY = 0;
+	ClientCursorImage_t image;
+	uint64_t ulSerial = 0;
+	struct wl_listener commit{};
+	struct wl_listener destroy{};
+	struct wl_listener clientDestroy{};
+} s_ClientCursor;
+static std::mutex s_ClientCursorImageMutex;
+static std::atomic<uint64_t> s_ulActiveClientCursorSerial = { 0 };
+
+static void wlserver_update_client_cursor_active()
+{
+	struct wlr_seat_client *pFocused = wlserver.wlr.seat->pointer_state.focused_client;
+	uint64_t ulSerial = pFocused && s_ClientCursor.pClient && pFocused->client == s_ClientCursor.pClient ? s_ClientCursor.ulSerial : 0;
+	if ( s_ulActiveClientCursorSerial.exchange( ulSerial ) != ulSerial )
+		hasCursorRepaint = true;
+}
+
+static void wlserver_read_client_cursor()
+{
+	static uint64_t s_ulSerial = 0;
+	ClientCursorImage_t image;
+
+	if ( struct wlr_surface *pSurface = s_ClientCursor.pSurface )
+	{
+		VulkanWlrTexture_t *pTex = (VulkanWlrTexture_t *) wlr_surface_get_texture( pSurface );
+		void *pData = nullptr;
+		uint32_t uFormat = 0;
+		size_t uStride = 0;
+		if ( pTex && pTex->buf && wlr_buffer_begin_data_ptr_access( pTex->buf, WLR_BUFFER_DATA_PTR_ACCESS_READ, &pData, &uFormat, &uStride ) )
+		{
+			if ( uFormat == DRM_FORMAT_ARGB8888 || uFormat == DRM_FORMAT_XRGB8888 )
+			{
+				image.nWidth = pTex->buf->width;
+				image.nHeight = pTex->buf->height;
+				image.pixels.resize( size_t( image.nWidth ) * image.nHeight );
+				for ( int32_t y = 0; y < image.nHeight; y++ )
+				{
+					const uint32_t *pRow = (const uint32_t *)( (const uint8_t *)pData + y * uStride );
+					for ( int32_t x = 0; x < image.nWidth; x++ )
+						image.pixels[ y * image.nWidth + x ] = uFormat == DRM_FORMAT_XRGB8888 ? ( pRow[ x ] | 0xff000000 ) : pRow[ x ];
+				}
+			}
+			wlr_buffer_end_data_ptr_access( pTex->buf );
+		}
+	}
+
+	image.nHotspotX = s_ClientCursor.nHotspotX;
+	image.nHotspotY = s_ClientCursor.nHotspotY;
+	{
+		std::scoped_lock lock( s_ClientCursorImageMutex );
+		s_ClientCursor.image = std::move( image );
+	}
+	s_ClientCursor.ulSerial = ++s_ulSerial;
+	wlserver_update_client_cursor_active();
+}
+
+static void wlserver_set_client_cursor_surface( struct wlr_surface *pSurface )
+{
+	if ( s_ClientCursor.pSurface )
+	{
+		wl_list_remove( &s_ClientCursor.commit.link );
+		wl_list_remove( &s_ClientCursor.destroy.link );
+	}
+
+	s_ClientCursor.pSurface = pSurface;
+	if ( pSurface )
+	{
+		s_ClientCursor.commit.notify = []( struct wl_listener *, void * )
+		{
+			s_ClientCursor.nHotspotX -= s_ClientCursor.pSurface->current.dx;
+			s_ClientCursor.nHotspotY -= s_ClientCursor.pSurface->current.dy;
+			wlserver_read_client_cursor();
+		};
+		wl_signal_add( &pSurface->events.commit, &s_ClientCursor.commit );
+		s_ClientCursor.destroy.notify = []( struct wl_listener *, void * )
+		{
+			wlserver_set_client_cursor_surface( nullptr );
+			wlserver_read_client_cursor();
+		};
+		wl_signal_add( &pSurface->events.destroy, &s_ClientCursor.destroy );
+	}
+}
+
+static void wlserver_handle_request_set_cursor( struct wl_listener *pListener, void *pData )
+{
+	auto *pEvent = (struct wlr_seat_pointer_request_set_cursor_event *) pData;
+	if ( pEvent->seat_client != wlserver.wlr.seat->pointer_state.focused_client )
+		return;
+
+	struct wl_client *pClient = pEvent->seat_client->client;
+	for ( auto &pServer : wlserver.wlr.xwayland_servers )
+	{
+		if ( pServer && pServer->get_client() == pClient )
+			return;
+	}
+
+	if ( s_ClientCursor.pClient != pClient )
+	{
+		if ( s_ClientCursor.pClient )
+			wl_list_remove( &s_ClientCursor.clientDestroy.link );
+		s_ClientCursor.pClient = pClient;
+		s_ClientCursor.clientDestroy.notify = []( struct wl_listener *, void * )
+		{
+			wl_list_remove( &s_ClientCursor.clientDestroy.link );
+			s_ClientCursor.pClient = nullptr;
+			wlserver_set_client_cursor_surface( nullptr );
+			wlserver_update_client_cursor_active();
+		};
+		wl_client_add_destroy_listener( pClient, &s_ClientCursor.clientDestroy );
+	}
+	s_ClientCursor.nHotspotX = pEvent->hotspot_x;
+	s_ClientCursor.nHotspotY = pEvent->hotspot_y;
+	wlserver_set_client_cursor_surface( pEvent->surface );
+	wlserver_read_client_cursor();
+}
+static struct wl_listener s_RequestSetCursorListener;
+
+uint64_t wlserver_client_cursor_serial()
+{
+	return s_ulActiveClientCursorSerial.load();
+}
+
+ClientCursorImage_t wlserver_client_cursor_image()
+{
+	std::scoped_lock lock( s_ClientCursorImageMutex );
+	return s_ClientCursor.image;
+}
 
 static void wlserver_handle_request_set_selection( struct wl_listener *pListener, void *pData )
 {
@@ -2701,9 +2960,7 @@ static void wlserver_handle_request_set_selection( struct wl_listener *pListener
 	s_pClipboardRead = pRead;
 }
 
-bool wlserver_init( void ) {
-	assert( wlserver.display != nullptr );
-
+static bool wlserver_create( void ) {
 	wl_list_init(&pending_surfaces);
 
 	wlserver.wlr.multi_backend = wlr_multi_backend_create( wlserver.event_loop );
@@ -2845,20 +3102,20 @@ bool wlserver_init( void ) {
 
 	wl_log.infof("Running compositor on wayland display '%s'", wlserver.wl_display_name);
 
-	wlserver_lock();
 	bool bBackendStarted = wlr_backend_start( wlserver.wlr.multi_backend );
-	wlserver_unlock();
 
 	if (!bBackendStarted)
 	{
 		wl_log.errorf("Failed to start backend");
 		wlr_backend_destroy( wlserver.wlr.multi_backend );
-		wl_display_destroy(wlserver.display);
+		wlserver_destroy_display();
 		return false;
 	}
 
 	s_RequestSetSelectionListener.notify = wlserver_handle_request_set_selection;
 	wl_signal_add( &wlserver.wlr.seat->events.request_set_selection, &s_RequestSetSelectionListener );
+	s_RequestSetCursorListener.notify = wlserver_handle_request_set_cursor;
+	wl_signal_add( &wlserver.wlr.seat->events.request_set_cursor, &s_RequestSetCursorListener );
 
 	wl_signal_emit( &wlserver.wlr.multi_backend->events.new_input, kbd );
 
@@ -2894,10 +3151,8 @@ bool wlserver_init( void ) {
 	for (size_t i = 0; i < wlserver.wlr.xwayland_servers.size(); i++)
 	{
 		while (!wlserver.wlr.xwayland_servers[i]->is_xwayland_ready()) {
-			wlserver_lock();
 			wl_display_flush_clients(wlserver.display);
 			int ret = wl_event_loop_dispatch(wlserver.event_loop, -1);
-			wlserver_unlock();
 			if (ret < 0) {
 				wl_log.errorf("wl_event_loop_dispatch failed\n");
 				return false;
@@ -2908,129 +3163,64 @@ bool wlserver_init( void ) {
 	return true;
 }
 
-pthread_mutex_t waylock = PTHREAD_MUTEX_INITIALIZER;
-
-bool wlserver_is_lock_held(void)
-{
-	int err = pthread_mutex_trylock(&waylock);
-	if (err == 0)
-	{
-		pthread_mutex_unlock(&waylock);
-		return false;
-	}
-	return true;
-}
-
-void wlserver_lock(void)
-{
-	pthread_mutex_lock(&waylock);
-}
-
-void wlserver_unlock(bool flush)
-{
-    if (flush)
-	    wl_display_flush_clients(wlserver.display);
-	pthread_mutex_unlock(&waylock);
+bool wlserver_init( void ) {
+	bool bRet = false;
+	wlserver_emit_and_wait( [&] { bRet = wlserver_create(); } );
+	return bRet;
 }
 
 extern std::mutex g_SteamCompMgrXWaylandServerMutex;
 
-static int g_wlserverNudgePipe[2] = {-1, -1};
+static lilypad::Waiter<> s_WaylandWaiter;
 
 void wlserver_run(void)
 {
+	// Stays on the main thread, as it is also the process name.
 	pthread_setname_np( pthread_self(), "gamescope-wl" );
 
-	if ( pipe2( g_wlserverNudgePipe, O_CLOEXEC | O_NONBLOCK ) != 0 )
-	{
-		wl_log.errorf_errno( "wlserver: pipe2 failed" );
-		exit( 1 );
-	}
-
-	struct pollfd pollfds[2] = {
-        {
-            .fd = wl_event_loop_get_fd( wlserver.event_loop ),
-            .events = POLLIN,
-	    },
-        {
-			.fd = g_wlserverNudgePipe[ 0 ],
-			.events = POLLIN,
-        },
-    };
+	s_WaylandWaiter.AddWaitable( wlserver.wayland_display );
 
 	wlserver.bWaylandServerRunning = true;
 	wlserver.bWaylandServerRunning.notify_all();
 
 	while ( !g_bShutdownWLServer )
 	{
-		int ret = poll( pollfds, 2, -1 );
-
-		if ( ret < 0 ) {
-			if ( errno == EINTR || errno == EAGAIN )
-				continue;
-			wl_log.errorf_errno( "poll failed" );
+		if ( s_WaylandWaiter.PollEvents() < 0 )
 			break;
-		}
 
-		if ( pollfds[ 0 ].revents & (POLLHUP | POLLERR) ) {
-			wl_log.errorf( "socket %s", ( pollfds[ 0 ].revents & POLLERR ) ? "error" : "closed" );
-			break;
-		}
-
-		if ( pollfds[ 0 ].revents & POLLIN ) {
-			// We have wayland stuff to do, do it while locked
-			wlserver_lock();
-
-			wl_display_flush_clients(wlserver.display);
-			int ret = wl_event_loop_dispatch(wlserver.event_loop, 0);
-			if (ret < 0) {
-				wlserver_unlock();
-				break;
-			}
-
-			wlserver_unlock();
-
-			// need to defer these to avoid double-locking with m_mutActiveConnectors.
-			if ( wlserver.physical_cursor_move )
-			{
-				if ( GetBackend() )
-				{
-					GetBackend()->NotifyPhysicalInput( gamescope::InputType::Mouse );
-				}
-				wlserver.physical_cursor_move = false;
-			}
-		}
+		// Off the Wayland thread, which others call into holding m_mutActiveConnectors.
+		if ( wlserver.physical_cursor_move.exchange( false ) && GetBackend() )
+			GetBackend()->NotifyPhysicalInput( gamescope::InputType::Mouse );
 	}
 
 	wlserver.bWaylandServerRunning = false;
 	wlserver.bWaylandServerRunning.notify_all();
 
+	wlserver_emit_and_wait( []
 	{
-		wlserver_lock();
 		{
 			std::unique_lock lock3(wlserver.xdg_commit_lock);
 			for ( auto &entry : wlserver.xdg_commit_queue )
 				wlserver_present_timing_discard( entry.present_timing );
 			wlserver.xdg_commit_queue.clear();
 		}
-		wlserver_unlock();
-	}
 
-	{
-		std::unique_lock lock4(wlserver.non_toplevel_commit_lock);
-		for ( auto &entry : wlserver.non_toplevel_commit_queue )
 		{
-			wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
-			if ( entry.buf )
-				wlr_buffer_unlock( entry.buf );
+			std::unique_lock lock4(wlserver.non_toplevel_commit_lock);
+			for ( auto &entry : wlserver.non_toplevel_commit_queue )
+			{
+				wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+				if ( entry.buf )
+					wlr_buffer_unlock( entry.buf );
+			}
+			wlserver.non_toplevel_commit_queue.clear();
 		}
-		wlserver.non_toplevel_commit_queue.clear();
-	}
 
-	{
-		std::unique_lock lock2(g_wlserver_xdg_shell_windows_lock);
-		wlserver.xdg_wins.clear();
-	}
+		{
+			std::unique_lock lock2(g_wlserver_xdg_shell_windows_lock);
+			wlserver.xdg_wins.clear();
+		}
+	} );
 
 #if HAVE_LIBEIS
 	g_InputServer = nullptr;
@@ -3038,52 +3228,49 @@ void wlserver_run(void)
 
 	// Released when steamcompmgr closes.
 	std::unique_lock<std::mutex> xwayland_server_guard(g_SteamCompMgrXWaylandServerMutex);
-	// We need to shutdown Xwayland before disconnecting all clients, otherwise
-	// wlroots will restart it automatically.
-	wlserver_lock();
-	wlserver.wlr.xwayland_servers.clear();
-
+	wlserver_emit_and_wait( []
 	{
-		std::vector<NonToplevelCommit_t> &deferred = wlserver_non_toplevel_deferred_commits();
-		for ( auto &entry : deferred )
-			wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
-		deferred.clear();
-	}
+		// We need to shutdown Xwayland before disconnecting all clients, otherwise
+		// wlroots will restart it automatically.
+		wlserver.wlr.xwayland_servers.clear();
 
-	wl_list_remove( &new_surface_listener.link );
-	wl_list_remove( &new_input_listener.link );
-	wl_list_remove( &wlserver.new_pointer_constraint.link );
-	wl_list_remove( &wlserver.new_xdg_toplevel.link );
-	wl_list_remove( &wlserver.new_layer_shell_surface.link );
-	wl_list_remove( &s_RequestSetSelectionListener.link );
+		{
+			std::vector<NonToplevelCommit_t> &deferred = wlserver_non_toplevel_deferred_commits();
+			for ( auto &entry : deferred )
+				wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+			deferred.clear();
+		}
+
+		wl_list_remove( &new_surface_listener.link );
+		wl_list_remove( &new_input_listener.link );
+		wl_list_remove( &wlserver.new_pointer_constraint.link );
+		wl_list_remove( &wlserver.new_xdg_toplevel.link );
+		wl_list_remove( &wlserver.new_layer_shell_surface.link );
+		wl_list_remove( &s_RequestSetSelectionListener.link );
+		wl_list_remove( &s_RequestSetCursorListener.link );
+		wlserver_set_client_cursor_surface( nullptr );
+		if ( s_ClientCursor.pClient )
+			wl_list_remove( &s_ClientCursor.clientDestroy.link );
+		s_ClientCursor.pClient = nullptr;
 
 #if HAVE_SESSION
-	if ( wlserver.wlr.session )
-		wl_list_remove( &wlserver.session_active.link );
+		if ( wlserver.wlr.session )
+			wl_list_remove( &wlserver.session_active.link );
 #endif
 
-	wl_display_destroy_clients(wlserver.display);
-	wl_display_destroy(wlserver.display);
-    wlserver.display = NULL;
-	wlserver_unlock(false);
+		wlserver_destroy_display();
+	} );
 }
 
 void wlserver_shutdown()
 {
-    assert( wlserver_is_lock_held() );
-
 	g_bShutdownWLServer = true;
-
-    if (wlserver.display)
-    {
-        if ( write( g_wlserverNudgePipe[ 1 ], "\n", 1 ) < 0 )
-            wl_log.errorf_errno( "wlserver_force_shutdown: write failed" );
-    }
+	s_WaylandWaiter.Nudge();
 }
 
 void wlserver_keyboardfocus( struct wlr_surface *surface, bool bConstrain )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	if (wlserver.kb_focus_surface != surface) {
 		if ( wlserver.kb_focus_surface ) {
@@ -3117,10 +3304,20 @@ void wlserver_keyboardfocus( struct wlr_surface *surface, bool bConstrain )
 	wlserver.kb_focus_surface = surface;
 
 	if ( bConstrain )
-	{
-		struct wlr_pointer_constraint_v1 *constraint = wlr_pointer_constraints_v1_constraint_for_surface( wlserver.constraints, surface, wlserver.wlr.seat );
-		wlserver_constrain_cursor( constraint );
-	}
+		wlserver_constrain_cursor( wlserver_kb_focus_constraint() );
+}
+
+// A layer overlay that gives up the keyboard may have no window to return it to.
+void wlserver_release_layer_keyboard_focus()
+{
+	assert( wlserver_is_command_thread() );
+
+	if ( !wlserver.kb_focus_surface || !wlr_layer_surface_v1_try_from_wlr_surface( wlserver.kb_focus_surface ) )
+		return;
+
+	wlr_seat_keyboard_notify_clear_focus( wlserver.wlr.seat );
+	wlserver.kb_focus_surface = nullptr;
+	wlserver_constrain_cursor( nullptr );
 }
 
 bool wlserver_process_hotkeys( wlr_keyboard *keyboard, uint32_t key, bool press )
@@ -3190,7 +3387,7 @@ bool wlserver_process_hotkeys( wlr_keyboard *keyboard, uint32_t key, bool press 
 
 void wlserver_key( uint32_t key, bool press, uint32_t time )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	wlr_keyboard *keyboard = wlserver.wlr.virtual_keyboard_device;
 
@@ -3206,7 +3403,7 @@ void wlserver_key( uint32_t key, bool press, uint32_t time )
 
 void wlserver_keyboard_modifiers( uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	wlr_keyboard *keyboard = wlserver.wlr.virtual_keyboard_device;
 	if ( keyboard->keymap && group >= xkb_keymap_num_layouts( keyboard->keymap ) )
@@ -3265,7 +3462,7 @@ struct wlr_surface *wlserver_surface_to_override_surface( struct wlr_surface *pS
 
 std::pair<int, int> wlserver_get_surface_extent( struct wlr_surface *pSurface )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	pSurface = wlserver_surface_to_override_surface( pSurface );
 
@@ -3290,7 +3487,7 @@ void wlserver_oncursorevent()
 
 bool wlserver_input_held()
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	return wlserver.wlr.seat->pointer_state.button_count > 0 || !wlserver.touch_down_ids.empty();
 }
@@ -3299,7 +3496,7 @@ bool wlserver_input_held()
 // client reads its own moves back as motion. Subtract them until the press ends.
 void wlserver_drag_anchor_move( struct wlr_surface *surface, int x, int y, int base_x, int base_y )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	if ( wlserver.drag_anchor.surface != surface )
 	{
@@ -3318,7 +3515,7 @@ void wlserver_drag_anchor_move( struct wlr_surface *surface, int x, int y, int b
 
 static void wlserver_drag_anchor_apply( double &x, double &y )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	if ( wlserver.drag_anchor.surface != wlserver.mouse_focus_surface )
 		return;
@@ -3330,7 +3527,7 @@ static void wlserver_drag_anchor_apply( double &x, double &y )
 // The dragged surface is gone, drop the anchor and let the focus pass re-place.
 static void wlserver_drag_anchor_forget( struct wlr_surface *surface )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	if ( wlserver.drag_settle_surface == surface )
 		wlserver.drag_settle_surface = nullptr;
@@ -3349,7 +3546,7 @@ static constexpr int k_nDragSettleBudget = 32;
 // Nothing is pressed any more, let the focus pass put the window back on the screen.
 static void wlserver_drag_anchor_release()
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	if ( wlserver_input_held() )
 		return;
@@ -3384,11 +3581,35 @@ static std::pair<int, int> wlserver_get_cursor_bounds()
 	return std::make_pair( nWidth, nHeight );
 }
 
-static void wlserver_clampcursor()
+struct CursorExtents_t
+{
+	double flMinX = 0.0, flMinY = 0.0, flMaxX = 0.0, flMaxY = 0.0;
+};
+
+// Overlay input must remain reachable in letterbox margins.
+static CursorExtents_t wlserver_get_cursor_extents()
 {
 	auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
-	wlserver.mouse_surface_cursorx = std::clamp( wlserver.mouse_surface_cursorx, 0.0, double( std::max( nWidth - 1, 0 ) ) );
-	wlserver.mouse_surface_cursory = std::clamp( wlserver.mouse_surface_cursory, 0.0, double( std::max( nHeight - 1, 0 ) ) );
+	CursorExtents_t extents{ 0.0, 0.0, double( nWidth ), double( nHeight ) };
+
+	bool bOverlayInput = std::any_of( wlserver.pointer_overlays.begin(), wlserver.pointer_overlays.end(),
+		[]( struct wlr_surface *pOverlay ) { return pixman_region32_not_empty( &pOverlay->input_region ); } );
+	if ( bOverlayInput && focusedWindowScaleX != 0.0f && focusedWindowScaleY != 0.0f )
+	{
+		extents.flMinX = std::min( extents.flMinX, double( focusedWindowOffsetX ) * focusedWindowScaleX );
+		extents.flMinY = std::min( extents.flMinY, double( focusedWindowOffsetY ) * focusedWindowScaleY );
+		extents.flMaxX = std::max( extents.flMaxX, ( g_nOutputWidth + double( focusedWindowOffsetX ) ) * focusedWindowScaleX );
+		extents.flMaxY = std::max( extents.flMaxY, ( g_nOutputHeight + double( focusedWindowOffsetY ) ) * focusedWindowScaleY );
+	}
+
+	return extents;
+}
+
+static void wlserver_clampcursor()
+{
+	CursorExtents_t extents = wlserver_get_cursor_extents();
+	wlserver.mouse_surface_cursorx = std::clamp( wlserver.mouse_surface_cursorx, extents.flMinX, std::max( extents.flMaxX - 1.0, extents.flMinX ) );
+	wlserver.mouse_surface_cursory = std::clamp( wlserver.mouse_surface_cursory, extents.flMinY, std::max( extents.flMaxY - 1.0, extents.flMinY ) );
 }
 
 static struct wlr_surface *wlserver_pointer_surface_at( struct wlr_surface *surface, double x, double y, double *sx, double *sy )
@@ -3405,17 +3626,172 @@ static struct wlr_surface *wlserver_pointer_surface_at( struct wlr_surface *surf
 	return surface;
 }
 
+static bool wlserver_is_pointer_overlay( struct wlr_surface *pSurface )
+{
+	return std::find( wlserver.pointer_overlays.begin(), wlserver.pointer_overlays.end(), pSurface ) != wlserver.pointer_overlays.end();
+}
+
+static std::pair<int32_t, int32_t> wlserver_layer_position( struct wlr_surface *pSurface )
+{
+	wlserver_wl_surface_info *pInfo = pSurface ? get_wl_surface_info( pSurface ) : nullptr;
+	if ( !pInfo || !pInfo->xdg_surface || !pInfo->xdg_surface->layer_surface )
+		return { 0, 0 };
+	return { pInfo->xdg_surface->nLayerX.load(), pInfo->xdg_surface->nLayerY.load() };
+}
+
+static void wlserver_focus_to_overlay( struct wlr_surface *pOverlay, double x, double y, double *ox, double *oy )
+{
+	auto [nLayerX, nLayerY] = wlserver_layer_position( pOverlay );
+	float flRatio, flOffsetX, flOffsetY;
+	wlserver_layer_overlay_fit( g_nOutputWidth, g_nOutputHeight, flRatio, flOffsetX, flOffsetY );
+	*ox = ( x / focusedWindowScaleX - focusedWindowOffsetX - flOffsetX ) / flRatio - nLayerX;
+	*oy = ( y / focusedWindowScaleY - focusedWindowOffsetY - flOffsetY ) / flRatio - nLayerY;
+}
+
+static struct wlr_surface *wlserver_overlay_hit( double x, double y, double *sx, double *sy )
+{
+	if ( wlserver.pointer_overlays.empty() || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
+		return nullptr;
+
+	for ( struct wlr_surface *pOverlay : wlserver.pointer_overlays )
+	{
+		double flOverlayX, flOverlayY;
+		wlserver_focus_to_overlay( pOverlay, x, y, &flOverlayX, &flOverlayY );
+		if ( pixman_region32_contains_point( &pOverlay->input_region, int( floor( flOverlayX ) ), int( floor( flOverlayY ) ), nullptr ) )
+		{
+			*sx = flOverlayX;
+			*sy = flOverlayY;
+			return pOverlay;
+		}
+	}
+
+	return nullptr;
+}
+
+static struct wlr_surface *wlserver_pointer_overlay_at( double x, double y, double *sx, double *sy )
+{
+	// Crossing an overlay must not move an active drag to another surface.
+	if ( wlserver_input_held() )
+	{
+		struct wlr_surface *pFocused = wlserver.wlr.seat->pointer_state.focused_surface;
+		if ( !wlserver_is_pointer_overlay( pFocused ) || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
+			return nullptr;
+		wlserver_focus_to_overlay( pFocused, x, y, sx, sy );
+		return pFocused;
+	}
+
+	return wlserver_overlay_hit( x, y, sx, sy );
+}
+
+// Remember the clicked overlay so keyboard focus survives pointer motion.
+static void wlserver_note_press( struct wlr_surface *pSurface )
+{
+	// Presses on Steam's overlay must not take the keyboard from a clicked overlay.
+	if ( wlserver.steam_overlay_has_input )
+		return;
+
+	struct wlr_surface *pClicked = wlserver_is_pointer_overlay( pSurface ) ? pSurface : nullptr;
+	if ( wlserver.clicked_overlay == pClicked )
+		return;
+
+	wlserver.clicked_overlay = pClicked;
+	MakeFocusDirty();
+	nudge_steamcompmgr();
+}
+
+static struct wlr_surface *wlserver_pointer_target( double x, double y, double *sx, double *sy )
+{
+	if ( struct wlr_surface *pOverlay = wlserver_pointer_overlay_at( x, y, sx, sy ) )
+		return pOverlay;
+
+	auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
+	x = std::clamp( x, 0.0, double( std::max( nWidth - 1, 0 ) ) );
+	y = std::clamp( y, 0.0, double( std::max( nHeight - 1, 0 ) ) );
+	// Anchor after clamping since anchored positions can leave the bounds.
+	wlserver_drag_anchor_apply( x, y );
+	return wlserver_pointer_surface_at( wlserver.mouse_focus_surface, x, y, sx, sy );
+}
+
+static void wlserver_refresh_pointer_target()
+{
+	if ( !wlserver.mouse_focus_surface || wlserver_input_held() )
+		return;
+
+	double flCursorX = wlserver.mouse_surface_cursorx;
+	double flCursorY = wlserver.mouse_surface_cursory;
+
+	// A locked pointer is drawn at its hint.
+	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( pConstraint && pConstraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED &&
+		 pConstraint->current.cursor_hint.enabled && pConstraint->surface == wlserver.mouse_focus_surface )
+	{
+		flCursorX = pConstraint->current.cursor_hint.x;
+		flCursorY = pConstraint->current.cursor_hint.y;
+	}
+
+	double sx, sy;
+	struct wlr_surface *focus = wlserver_pointer_target( flCursorX, flCursorY, &sx, &sy );
+	if ( focus && focus != wlserver.wlr.seat->pointer_state.focused_surface )
+	{
+		// Keep the cursor where it was drawn when another surface takes the pointer.
+		wlserver.mouse_surface_cursorx = flCursorX;
+		wlserver.mouse_surface_cursory = flCursorY;
+	}
+	wlserver_update_pointer_focus( focus, sx, sy );
+}
+
+std::pair<int, int> wlserver_get_layer_space()
+{
+	// Native clients only see server 0's wl_output.
+	gamescope_xwayland_server_t *pServer = wlserver_get_xwayland_server( 0 );
+	struct wlr_output *pOutput = pServer ? pServer->get_output() : nullptr;
+	if ( !pOutput || pOutput->width <= 0 || pOutput->height <= 0 )
+		return { g_nNestedWidth, g_nNestedHeight };
+	return { pOutput->width, pOutput->height };
+}
+
+void wlserver_layer_overlay_fit( int nOutputWidth, int nOutputHeight, float &flRatio, float &flOffsetX, float &flOffsetY )
+{
+	auto [nSpaceWidth, nSpaceHeight] = wlserver_get_layer_space();
+	flRatio = std::min( nOutputWidth / float( nSpaceWidth ), nOutputHeight / float( nSpaceHeight ) );
+	flOffsetX = truncf( ( nOutputWidth - nSpaceWidth * flRatio ) / 2.0f );
+	flOffsetY = truncf( ( nOutputHeight - nSpaceHeight * flRatio ) / 2.0f );
+}
+
+void wlserver_refresh_overlay_pointer_target()
+{
+	assert( wlserver_is_command_thread() );
+
+	if ( !wlserver.pointer_overlays.empty() )
+		wlserver_refresh_pointer_target();
+}
+
+void wlserver_set_pointer_overlays( std::vector<struct wlr_surface *> overlays )
+{
+	assert( wlserver_is_command_thread() );
+
+	if ( wlserver.pointer_overlays == overlays )
+		return;
+
+	wlserver.pointer_overlays = std::move( overlays );
+	wlserver_refresh_pointer_target();
+}
+
 static void wlserver_update_pointer_focus( struct wlr_surface *surface, double sx, double sy )
 {
 	if ( !surface || wlserver.wlr.seat->pointer_state.focused_surface == surface )
 		return;
 
 	wlr_seat_pointer_notify_enter( wlserver.wlr.seat, surface, sx, sy );
+	wlserver_update_client_cursor_active();
+
+	// The old constraint's hint is in the previous surface's coordinates.
+	wlserver_constrain_cursor( wlserver_kb_focus_constraint(), false );
 }
 
 void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y /* = 0 */ )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	if ( wlserver.mouse_focus_surface == wlrsurface )
 	{
@@ -3441,7 +3817,7 @@ void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y
 
 	double sx = wlserver.mouse_surface_cursorx;
 	double sy = wlserver.mouse_surface_cursory;
-	struct wlr_surface *focus = wlserver_pointer_surface_at( wlrsurface, sx, sy, &sx, &sy );
+	struct wlr_surface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
 
 	wlserver_oncursorevent();
 	wlserver_update_pointer_focus( focus, sx, sy );
@@ -3563,7 +3939,20 @@ static void wlserver_update_cursor_constraint()
 		pixman_region32_clear(&wlserver.confine);
 }
 
-static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint )
+static struct wlr_pointer_constraint_v1 *wlserver_kb_focus_constraint()
+{
+	struct wlr_surface *pKbSurface = wlserver.kb_focus_surface;
+	struct wlr_surface *pMouseSurface = wlserver.wlr.seat->pointer_state.focused_surface;
+	if ( !pMouseSurface )
+		pMouseSurface = wlserver.mouse_focus_surface;
+	if ( !pKbSurface )
+		return nullptr;
+	if ( pMouseSurface && wl_resource_get_client( pMouseSurface->resource ) != wl_resource_get_client( pKbSurface->resource ) )
+		return nullptr;
+	return wlr_pointer_constraints_v1_constraint_for_surface( wlserver.constraints, pKbSurface, wlserver.wlr.seat );
+}
+
+static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint, bool bWarpToHint )
 {
 	struct wlr_pointer_constraint_v1 *pOldConstraint = wlserver.GetCursorConstraint();
 
@@ -3572,7 +3961,7 @@ static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewCon
 
 	if ( pOldConstraint )
 	{
-		if ( !pNewConstraint )
+		if ( !pNewConstraint && bWarpToHint )
 			wlserver_warp_to_constraint_hint();
 
 		wlr_pointer_constraint_v1_send_deactivated( pOldConstraint );
@@ -3634,7 +4023,7 @@ static void handle_pointer_constraint(struct wl_listener *listener, void *data)
 	pGamescopeConstraint->destroy.notify = handle_constraint_destroy;
 	wl_signal_add(&pConstraint->events.destroy, &pGamescopeConstraint->destroy);
 
-	if ( wlserver.kb_focus_surface && wlserver.kb_focus_surface == pConstraint->surface )
+	if ( pConstraint == wlserver_kb_focus_constraint() )
 		wlserver_constrain_cursor(pConstraint);
 }
 
@@ -3670,7 +4059,7 @@ static bool wlserver_apply_constraint( double *dx, double *dy )
 
 void wlserver_mousemotion( double dx, double dy, uint32_t time )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	dx *= g_mouseSensitivity;
 	dy *= g_mouseSensitivity;
@@ -3695,18 +4084,21 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
 
 	double sx = wlserver.mouse_surface_cursorx;
 	double sy = wlserver.mouse_surface_cursory;
-	wlserver_drag_anchor_apply( sx, sy );
 
-	struct wlr_surface *focus = wlserver_pointer_surface_at( wlserver.mouse_focus_surface, sx, sy, &sx, &sy );
+	struct wlr_pointer_constraint_v1 *pOldConstraint = wlserver.GetCursorConstraint();
+	struct wlr_surface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
 	wlserver_update_pointer_focus( focus, sx, sy );
 
-	wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
+	// A lock activated by entering the surface sends no motion.
+	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint || pConstraint == pOldConstraint || pConstraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED )
+		wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
 	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 }
 
 void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	wlserver.mouse_surface_cursorx = x;
 	wlserver.mouse_surface_cursory = y;
@@ -3721,12 +4113,15 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
 
 	double sx = wlserver.mouse_surface_cursorx;
 	double sy = wlserver.mouse_surface_cursory;
-	wlserver_drag_anchor_apply( sx, sy );
 
-	struct wlr_surface *focus = wlserver_pointer_surface_at( wlserver.mouse_focus_surface, sx, sy, &sx, &sy );
+	struct wlr_pointer_constraint_v1 *pOldConstraint = wlserver.GetCursorConstraint();
+	struct wlr_surface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
 	wlserver_update_pointer_focus( focus, sx, sy );
 
-	wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
+	// A lock activated by entering the surface sends no motion.
+	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint || pConstraint == pOldConstraint || pConstraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED )
+		wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
 	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 }
 
@@ -3739,7 +4134,10 @@ void wlserver_fake_mouse_pos( double x, double y )
 
 void wlserver_mousebutton( int button, bool press, uint32_t time )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
+
+	if ( press )
+		wlserver_note_press( wlserver.wlr.seat->pointer_state.focused_surface );
 
 	wlserver.bCursorHidden = !wlserver.bCursorHasImage;
 
@@ -3748,11 +4146,15 @@ void wlserver_mousebutton( int button, bool press, uint32_t time )
 	wlr_seat_pointer_notify_button( wlserver.wlr.seat, time, button, press ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED );
 	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 	wlserver_drag_anchor_release();
+
+	// Apply any re-route the press held back.
+	if ( !press )
+		wlserver_refresh_pointer_target();
 }
 
 void wlserver_mousewheel( double flX, double flY, uint32_t time )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	wlr_seat_pointer_notify_axis( wlserver.wlr.seat, time, WL_POINTER_AXIS_HORIZONTAL_SCROLL, flX, flX * WLR_POINTER_AXIS_DISCRETE_STEP, WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL );
 	wlr_seat_pointer_notify_axis( wlserver.wlr.seat, time, WL_POINTER_AXIS_VERTICAL_SCROLL, flY, flY * WLR_POINTER_AXIS_DISCRETE_STEP, WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL );
@@ -3761,14 +4163,14 @@ void wlserver_mousewheel( double flX, double flY, uint32_t time )
 
 void wlserver_send_frame_done( struct wlr_surface *surf, const struct timespec *when )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	wlr_surface_send_frame_done( surf, when );
 }
 
 bool wlserver_surface_is_async( struct wlr_surface *surf )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	auto wl_surf = get_wl_surface_info( surf );
 	if ( !wl_surf )
@@ -3789,7 +4191,7 @@ bool wlserver_surface_is_async( struct wlr_surface *surf )
 
 bool wlserver_surface_is_fifo( struct wlr_surface *surf )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	auto wl_surf = get_wl_surface_info( surf );
 	if ( !wl_surf )
@@ -3807,7 +4209,7 @@ static std::shared_ptr<wlserver_vk_swapchain_feedback> s_NullFeedback;
 
 const std::shared_ptr<wlserver_vk_swapchain_feedback>& wlserver_surface_swapchain_feedback( struct wlr_surface *surf )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	auto wl_surf = get_wl_surface_info( surf );
 	if ( !wl_surf )
@@ -3850,7 +4252,7 @@ static void apply_touchscreen_orientation(GamescopePanelOrientation orientation,
 
 void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool bAlwaysWarpCursor, gamescope::IBackendConnector* connector )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	if ( wlserver.mouse_focus_surface != NULL )
 	{
@@ -3869,9 +4271,9 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 		tx *= focusedWindowScaleX;
 		ty *= focusedWindowScaleY;
 
-		auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
-		tx = clamp( tx, 0.0, nWidth - 0.1 );
-		ty = clamp( ty, 0.0, nHeight - 0.1 );
+		CursorExtents_t extents = wlserver_get_cursor_extents();
+		tx = clamp( tx, extents.flMinX, extents.flMaxX - 0.1 );
+		ty = clamp( ty, extents.flMinY, extents.flMaxY - 0.1 );
 
 		double trackpad_dx, trackpad_dy;
 
@@ -3882,8 +4284,17 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 
 		if ( eMode == gamescope::TouchClickModes::Passthrough )
 		{
-			double sx = tx, sy = ty;
-			wlserver_drag_anchor_apply( sx, sy );
+			double sx, sy;
+			struct wlr_touch_point *pPoint = wlr_seat_touch_get_point( wlserver.wlr.seat, touch_id );
+			if ( wlserver.touch_overlay_ids.count( touch_id ) && pPoint )
+				wlserver_focus_to_overlay( pPoint->surface, tx, ty, &sx, &sy );
+			else
+			{
+				auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
+				sx = clamp( tx, 0.0, nWidth - 0.1 );
+				sy = clamp( ty, 0.0, nHeight - 0.1 );
+				wlserver_drag_anchor_apply( sx, sy );
+			}
 			wlr_seat_touch_notify_motion( wlserver.wlr.seat, time, touch_id, sx, sy );
 
 			if ( bAlwaysWarpCursor )
@@ -3910,7 +4321,7 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 
 void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamescope::IBackendConnector* connector )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	if ( wlserver.mouse_focus_surface != NULL )
 	{
@@ -3934,8 +4345,16 @@ void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamesc
 		if ( eMode == gamescope::TouchClickModes::Passthrough )
 		{
 			double sx = tx, sy = ty;
-			wlserver_drag_anchor_apply( sx, sy );
-			wlr_seat_touch_notify_down( wlserver.wlr.seat, wlserver.mouse_focus_surface, time, touch_id, sx, sy );
+			struct wlr_surface *pTarget = wlserver_overlay_hit( tx, ty, &sx, &sy );
+			if ( pTarget )
+				wlserver.touch_overlay_ids.insert( touch_id );
+			else
+			{
+				pTarget = wlserver.mouse_focus_surface;
+				wlserver_drag_anchor_apply( sx, sy );
+			}
+			wlserver_note_press( pTarget );
+			wlr_seat_touch_notify_down( wlserver.wlr.seat, pTarget, time, touch_id, sx, sy );
 
 			wlserver.touch_down_ids.insert( touch_id );
 		}
@@ -3956,6 +4375,7 @@ void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamesc
 
 			if ( button != 0 && eMode < WLSERVER_BUTTON_COUNT && !wlserver.button_held[ eMode ] )
 			{
+				wlserver_note_press( wlserver.wlr.seat->pointer_state.focused_surface );
 				wlr_seat_pointer_notify_button( wlserver.wlr.seat, time, button, WL_POINTER_BUTTON_STATE_PRESSED );
 				wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 
@@ -3969,7 +4389,7 @@ void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamesc
 
 void wlserver_touchup( int touch_id, uint32_t time )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	// Release whatever the touch pressed even if its surface is gone, or the seat keeps the button down.
 	bool bReleasedAny = false;
@@ -3998,16 +4418,18 @@ void wlserver_touchup( int touch_id, uint32_t time )
 	{
 		wlr_seat_touch_notify_up( wlserver.wlr.seat, time, touch_id );
 		wlserver.touch_down_ids.erase( touch_id );
+		wlserver.touch_overlay_ids.erase( touch_id );
 	}
 
 	wlserver_drag_anchor_release();
+	wlserver_refresh_pointer_target();
 	bump_input_counter();
 }
 
 // Ends a group of touch events. Clients may not act on them until this is sent.
 void wlserver_touchframe()
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	wlr_seat_touch_notify_frame( wlserver.wlr.seat );
 }
@@ -4026,7 +4448,7 @@ const char *wlserver_get_wl_display_name( void )
 
 static void wlserver_x11_surface_info_set_wlr( struct wlserver_x11_surface_info *surf, struct wlr_surface *wlr_surf, bool override )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	if (!override)
 	{
@@ -4035,12 +4457,19 @@ static void wlserver_x11_surface_info_set_wlr( struct wlserver_x11_surface_info 
 	}
 
 	wlserver_wl_surface_info *wl_surf_info = get_wl_surface_info(wlr_surf);
+	if ( wl_surf_info->x11_surface && wl_surf_info->x11_surface != surf )
+	{
+		if ( wl_surf_info->x11_surface->override_surface == wlr_surf )
+			wl_surf_info->x11_surface->override_surface = nullptr;
+		if ( wl_surf_info->x11_surface->main_surface == wlr_surf )
+			wl_surf_info->x11_surface->main_surface = nullptr;
+	}
 	if (override)
 	{
-		if ( surf->override_surface )
+		if ( surf->override_surface && surf->override_surface != wlr_surf )
 		{
 			wlserver_wl_surface_info *wl_info = get_wl_surface_info(surf->override_surface);
-			if (wl_info)
+			if ( wl_info && wl_info->x11_surface == surf && surf->main_surface != surf->override_surface )
 				wl_info->x11_surface = nullptr;
 		}
 
@@ -4048,10 +4477,10 @@ static void wlserver_x11_surface_info_set_wlr( struct wlserver_x11_surface_info 
 	}
 	else
 	{
-		if ( surf->main_surface )
+		if ( surf->main_surface && surf->main_surface != wlr_surf )
 		{
 			wlserver_wl_surface_info *wl_info = get_wl_surface_info(surf->main_surface);
-			if (wl_info)
+			if ( wl_info && wl_info->x11_surface == surf && surf->override_surface != surf->main_surface )
 				wl_info->x11_surface = nullptr;
 		}
 
@@ -4164,23 +4593,25 @@ const char *gamescope_xwayland_server_t::get_nested_display_name() const
 
 void wlserver_x11_surface_info_finish( struct wlserver_x11_surface_info *surf )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
-	if (surf->main_surface)
+	struct wlr_surface *main_surface = surf->main_surface;
+	if (main_surface)
 	{
-		surf->xwayland_server->destroy_content_override( surf, surf->main_surface );
+		surf->xwayland_server->destroy_content_override( surf, main_surface );
 
-		wlserver_wl_surface_info *wl_info = get_wl_surface_info(surf->main_surface);
-		if (wl_info)
+		wlserver_wl_surface_info *wl_info = get_wl_surface_info(main_surface);
+		if (wl_info && wl_info->x11_surface == surf)
 			wl_info->x11_surface = nullptr;
 	}
 
-	if (surf->override_surface)
+	struct wlr_surface *override_surface = surf->override_surface;
+	if (override_surface)
 	{
-		surf->xwayland_server->destroy_content_override( surf, surf->override_surface );
+		surf->xwayland_server->destroy_content_override( surf, override_surface );
 
-		wlserver_wl_surface_info *wl_info = get_wl_surface_info(surf->override_surface);
-		if (wl_info)
+		wlserver_wl_surface_info *wl_info = get_wl_surface_info(override_surface);
+		if (wl_info && wl_info->x11_surface == surf)
 			wl_info->x11_surface = nullptr;
 	}
 
@@ -4192,7 +4623,7 @@ void wlserver_x11_surface_info_finish( struct wlserver_x11_surface_info *surf )
 
 void wlserver_set_xwayland_server_mode( size_t idx, int w, int h, int nRefreshmHz )
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	gamescope_xwayland_server_t *server = wlserver_get_xwayland_server( idx );
 	if ( !server )
@@ -4208,6 +4639,16 @@ void wlserver_set_xwayland_server_mode( size_t idx, int w, int h, int nRefreshmH
 	}
 
 	wl_log.infof("Updating mode for xwayland server #%zu: %dx%d@%d", idx, w, h, gamescope::ConvertmHzToHz( nRefreshmHz ) );
+
+	if ( idx != 0 )
+		return;
+
+	// A fixed-size layer surface has no reason to commit after a resize.
+	for ( auto &pWindow : wlserver_get_xdg_shell_windows() )
+	{
+		if ( pWindow->xdg().surface.layer_surface )
+			wlserver_place_layer_surface( &pWindow->xdg().surface );
+	}
 }
 
 // Definitely not very efficient if we end up with
@@ -4253,14 +4694,14 @@ std::vector<ResListEntry_t> wlserver_non_toplevel_commit_queue()
 
 std::vector<NonToplevelCommit_t> &wlserver_non_toplevel_deferred_commits()
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	return wlserver.non_toplevel_deferred_commits;
 }
 
 uint32_t wlserver_make_new_xwayland_server()
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	auto& server = wlserver.wlr.xwayland_servers.emplace_back(std::make_unique<gamescope_xwayland_server_t>(wlserver.display, (int)wlserver.wlr.xwayland_servers.size()));
 
@@ -4277,7 +4718,7 @@ uint32_t wlserver_make_new_xwayland_server()
 
 void wlserver_destroy_xwayland_server(gamescope_xwayland_server_t *server)
 {
-	assert( wlserver_is_lock_held() );
+	assert( wlserver_is_command_thread() );
 
 	std::erase_if(wlserver.wlr.xwayland_servers, [=](const auto& other) { return other.get() == server; });
 }
