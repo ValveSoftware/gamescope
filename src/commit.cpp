@@ -22,15 +22,12 @@ commit_t::~commit_t()
     if ( vulkanTex != nullptr )
         vulkanTex = nullptr;
 
-    wlserver_lock();
-    wlserver_present_timing_discard( present_timing );
-    if (!presentation_feedbacks.empty())
+    wlserver_emit( [present_timing = std::move( present_timing ), presentation_feedbacks = std::move( presentation_feedbacks ), buf = buf]() mutable
     {
-        wlserver_presentation_feedback_discard(presentation_feedbacks);
-        // presentation_feedbacks cleared by wlserver_presentation_feedback_discard
-    }
-    wlr_buffer_unlock( buf );
-    wlserver_unlock();
+        wlserver_present_timing_discard( present_timing );
+        wlserver_presentation_feedback_discard( presentation_feedbacks );
+        wlr_buffer_unlock( buf );
+    } );
 }
 
 GamescopeAppTextureColorspace commit_t::colorspace() const

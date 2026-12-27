@@ -79,9 +79,7 @@ public:
 
 	void hide()
 	{
-		wlserver_lock();
-		wlserver_mousehide();
-		wlserver_unlock( false );
+		wlserver_emit_and_wait( [&] { wlserver_mousehide(); } );
 		checkSuspension();
 	}
 
@@ -93,9 +91,6 @@ public:
 	void undirty() { getTexture(); }
 
 	xwayland_ctx_t *getCtx() const { return m_ctx; }
-
-	bool needs_server_flush() const { return m_needs_server_flush; }
-	void inform_flush() { m_needs_server_flush = false; }
 
 	void GetDesiredSize( int& nWidth, int &nHeight );
 
@@ -112,16 +107,16 @@ private:
 	bool m_bConstrained = false;
 	int m_hotspotX = 0, m_hotspotY = 0;
 
-	gamescope::OwningRc<CVulkanTexture> m_texture;
+	gamescope::PrivateRc<CVulkanTexture> m_texture;
 	bool m_dirty;
 	uint64_t m_ulLastConnectorId = 0;
 	uint64_t m_ulImageSerial = 0;
+	uint64_t m_ulClientCursorSerial = 0;
 	bool m_imageEmpty;
 
 	xwayland_ctx_t *m_ctx;
 
 	bool m_bCursorVisibleFeedback = false;
-	bool m_needs_server_flush = false;
 };
 
 extern std::vector< wlr_surface * > wayland_surfaces_deleted;

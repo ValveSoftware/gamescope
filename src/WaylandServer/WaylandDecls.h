@@ -1,24 +1,32 @@
 #pragma once
 
-namespace gamescope::WaylandServer
+namespace lilypad
 {
-    class CWaylandResource;
+    class WaylandResource;
+    struct WaylandResourceDesc;
 
     template <typename... Types>
-	class CWaylandProtocol;
+	class WaylandProtocol;
+}
+
+namespace gamescope::WaylandServer
+{
+    using lilypad::WaylandResource;
+    using lilypad::WaylandResourceDesc;
+    using lilypad::WaylandProtocol;
 
     class CLinuxDrmSyncobjManager;
     class CLinuxDrmSyncobjSurface;
     class CLinuxDrmSyncobjTimeline;
-    using CLinuxDrmSyncobj = CWaylandProtocol<CLinuxDrmSyncobjManager>;
+    using CLinuxDrmSyncobj = WaylandProtocol<CLinuxDrmSyncobjManager>;
 
     class CReshadeManager;
-    using CReshade = CWaylandProtocol<CReshadeManager>;
+    using CReshade = WaylandProtocol<CReshadeManager>;
 
     class CGamescopeActionBindingManager;
-    using CGamescopeActionBindingProtocol = CWaylandProtocol<CGamescopeActionBindingManager>;
+    using CGamescopeActionBindingProtocol = WaylandProtocol<CGamescopeActionBindingManager>;
 
     class CGamescopeLimiter;
-    using CGamescopeLimiterProtocol = CWaylandProtocol<CGamescopeLimiter>;
+    using CGamescopeLimiterProtocol = WaylandProtocol<CGamescopeLimiter>;
 
 }

@@ -278,9 +278,7 @@ void mangoapp_output_update( uint64_t vblanktime )
 
         if ( cv_mangoapp_use_output_timing )
         {
-            wlserver_lock();
-            wlserver_app_presented( g_uCurrentBasePlaneAppID, frametime );
-            wlserver_unlock();
+            wlserver_emit( [uAppID = g_uCurrentBasePlaneAppID, frametime] { wlserver_app_presented( uAppID, frametime ); } );
         }
 	}
 }

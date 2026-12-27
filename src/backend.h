@@ -277,7 +277,7 @@ namespace gamescope
         virtual bool ShouldPaintCursor() { return false; }
     };
 
-    class IBackendFb : public IRcObject
+    class IBackendFb : public RcObjectOverridable
     {
     public:
         virtual void SetBuffer( wlr_buffer *pClientBuffer ) = 0;
@@ -298,8 +298,8 @@ namespace gamescope
         CBaseBackendFb();
         virtual ~CBaseBackendFb();
 
-        uint32_t IncRef() override;
-        uint32_t DecRef() override;
+        uint32_t AddRef() override;
+        uint32_t Release() override;
 
         void SetBuffer( wlr_buffer *pClientBuffer ) override;
         void SetReleasePoint( std::shared_ptr<CReleaseTimelinePoint> pReleasePoint ) override;
@@ -341,7 +341,7 @@ namespace gamescope
         //
         // shared_ptr owns the structure.
         // Rc manages acquire/release of buffer to/from client while imported.
-        virtual OwningRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) = 0;
+        virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) = 0;
 
         virtual bool UsesModifiers() const = 0;
         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const = 0;

@@ -69,8 +69,8 @@ private:
 
 	std::unique_ptr<reshadefx::module> m_module;
     std::vector<VkPipeline> m_pipelines;
-    std::vector<gamescope::OwningRc<CVulkanTexture>> m_textures;
-    gamescope::OwningRc<CVulkanTexture> m_rt;
+    std::vector<gamescope::PrivateRc<CVulkanTexture>> m_textures;
+    gamescope::PrivateRc<CVulkanTexture> m_rt;
     std::vector<ReshadeCombinedImageSampler> m_samplers;
     std::vector<std::shared_ptr<ReshadeUniform>> m_uniforms;
 

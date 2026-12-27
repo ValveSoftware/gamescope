@@ -52,3 +52,37 @@ TEST_CASE( "SDR saturation targets the panel primaries in an HDR container", "[c
 		RequireColor( pq_to_nits( encoded ), sample.nits, 0.02f );
 	}
 }
+
+TEST_CASE( "Real display gamuts are plausible", "[color_helpers]" )
+{
+	REQUIRE( BIsPlausibleColorimetry( displaycolorimetry_709 ) );
+	REQUIRE( BIsPlausibleColorimetry( displaycolorimetry_2020 ) );
+	REQUIRE( BIsPlausibleColorimetry( displaycolorimetry_widegamutgeneric ) );
+	REQUIRE( BIsPlausibleColorimetry( displaycolorimetry_steamdeck_spec ) );
+}
+
+TEST_CASE( "Corrupt EDID colorimetry is implausible", "[color_helpers]" )
+{
+	const glm::vec2 r = displaycolorimetry_709.primaries.r;
+	const glm::vec2 g = displaycolorimetry_709.primaries.g;
+	const glm::vec2 b = displaycolorimetry_709.primaries.b;
+	const glm::vec2 w = displaycolorimetry_709.white;
+
+	const displaycolorimetry_t corrupt[] = {
+		{ { r, b, g }, w },
+		{ { g, r, b }, w },
+		{ { b, g, r }, w },
+		{ { g, b, r }, w },
+		{ { b, r, g }, w },
+		{ { r, g, g }, w },
+		{ { glm::vec2( r.x ), g, b }, w },
+		{ { r, g, b }, glm::vec2( 0.f ) },
+		// This is the colorimetry of the CHO0030 HDR TV.
+		{ { { 0.6376f, 0.3486f }, { 0.2851f, 0.5898f }, { 0.1406f, 0.7314f } }, { 0.3115f, 0.3271f } },
+	};
+	for ( const auto &colorimetry : corrupt )
+	{
+		CAPTURE( &colorimetry - corrupt );
+		REQUIRE_FALSE( BIsPlausibleColorimetry( colorimetry ) );
+	}
+}
