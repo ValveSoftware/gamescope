@@ -570,7 +570,7 @@ namespace gamescope
         uint32_t m_uKeyModifiers = 0;
         uint32_t m_uModMask[ GAMESCOPE_WAYLAND_MOD_COUNT ];
 
-        double m_flScroll120[2] = { 0.0, 0.0 };
+        std::optional<int64_t> m_oScroll120[2];
         double m_flScrollContinuous[2] = { 0.0, 0.0 };
 
 		wl_surface *m_pCurrentCursorSurface = nullptr;
@@ -3151,8 +3151,8 @@ namespace gamescope
 		m_pCurrentCursorSurface = nullptr;
 		m_bMouseEntered = false;
 
-		m_flScroll120[0] = 0.0;
-		m_flScroll120[1] = 0.0;
+		m_oScroll120[0].reset();
+		m_oScroll120[1].reset();
 		m_flScrollContinuous[0] = 0.0;
 		m_flScrollContinuous[1] = 0.0;
 	}
@@ -3242,14 +3242,15 @@ namespace gamescope
         assert( uAxis == WL_POINTER_AXIS_VERTICAL_SCROLL || uAxis == WL_POINTER_AXIS_HORIZONTAL_SCROLL );
 
         // Vertical is first in the wl_pointer_axis enum, flip y,x -> x,y
-        m_flScroll120[ !uAxis ] += nValue120 / 120.0;
+        auto &oScroll120 = m_oScroll120[ !uAxis ];
+        oScroll120 = oScroll120.value_or( 0 ) + nValue120;
     }
     void CWaylandInputThread::Wayland_Pointer_Frame( wl_pointer *pPointer )
     {
-        double flX = m_flScroll120[0] != 0.0 ? m_flScroll120[0] : m_flScrollContinuous[0];
-        double flY = m_flScroll120[1] != 0.0 ? m_flScroll120[1] : m_flScrollContinuous[1];
-        m_flScroll120[0] = 0.0;
-        m_flScroll120[1] = 0.0;
+        double flX = m_oScroll120[0] ? *m_oScroll120[0] / 120.0 : m_flScrollContinuous[0];
+        double flY = m_oScroll120[1] ? *m_oScroll120[1] / 120.0 : m_flScrollContinuous[1];
+        m_oScroll120[0].reset();
+        m_oScroll120[1].reset();
         m_flScrollContinuous[0] = 0.0;
         m_flScrollContinuous[1] = 0.0;
 
