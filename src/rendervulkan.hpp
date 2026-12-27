@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <array>
 #include <bitset>
+#include <cmath>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -16,6 +17,7 @@
 
 #include "main.hpp"
 
+#include "Timeline.h"
 #include "gamescope_shared.h"
 #include "backend.h"
 
@@ -129,7 +131,7 @@ inline GamescopeAppTextureColorspace VkColorSpaceToGamescopeAppTextureColorSpace
 	}
 }
 
-class CVulkanTexture : public gamescope::RcObject
+class CVulkanTexture : public gamescope::RcObjectOverridable
 {
 public:
 	struct createFlags {
@@ -162,11 +164,11 @@ public:
 		VkImageType imageType;
 	};
 
-	bool BInit( uint32_t width, uint32_t height, uint32_t depth, uint32_t drmFormat, createFlags flags, wlr_dmabuf_attributes *pDMA = nullptr, uint32_t contentWidth = 0, uint32_t contentHeight = 0, CVulkanTexture *pExistingImageToReuseMemory = nullptr, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb = nullptr );
+	bool BInit( uint32_t width, uint32_t height, uint32_t depth, uint32_t drmFormat, createFlags flags, wlr_dmabuf_attributes *pDMA = nullptr, uint32_t contentWidth = 0, uint32_t contentHeight = 0, CVulkanTexture *pExistingImageToReuseMemory = nullptr, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb = nullptr );
 	bool BInitFromSwapchain( VkImage image, uint32_t width, uint32_t height, VkFormat format );
 
-	uint32_t IncRef();
-	uint32_t DecRef();
+	uint32_t AddRef() override;
+	uint32_t Release() override;
 
 	bool IsInUse();
 
@@ -245,7 +247,7 @@ private:
 	uint32_t m_chromaPitch = 0;
 	
 	// If this texture owns the backend Fb (ie. it's an internal texture)
-	gamescope::OwningRc<gamescope::IBackendFb> m_pBackendFb;
+	gamescope::PrivateRc<gamescope::IBackendFb> m_pBackendFb;
 
 	uint8_t *m_pMappedData = nullptr;
 
@@ -301,8 +303,13 @@ struct FrameInfo_t
 	gamescope::Rc<CVulkanTexture> lut3D[EOTF_Count];
 
 	bool allowVRR;
+	// Content identical to the previous present, eg. an adaptive sync idle hold.
+	bool bRepeatFrame;
 	bool applyOutputColorMgmt; // drm only
+	bool output8bpc;
 	EOTF outputEncodingEOTF;
+
+	int nReservedLayers = 0;
 
 	// Maps output space onto the focused window's own space for absolute input.
 	// Not the base layer's transform, whose texture may already be upscaled.
@@ -312,24 +319,26 @@ struct FrameInfo_t
 	struct Layer_t
 	{
 		gamescope::Rc<CVulkanTexture> tex;
-		int zpos;
+		int zpos = 0;
 
-		vec2_t offset;
-		vec2_t scale;
+		vec2_t offset = { 0.0f, 0.0f };
+		vec2_t scale = { 1.0f, 1.0f };
 
-		float opacity;
+		float opacity = 1.0f;
 
 		GamescopeUpscaleFilter filter = GamescopeUpscaleFilter::LINEAR;
 
-		bool blackBorder;
-		bool applyColorMgmt; // drm only
+		bool blackBorder = false;
+		bool applyColorMgmt = false; // drm only
 
 		AlphaBlendingMode_t eAlphaBlendingMode = ALPHA_BLENDING_MODE_PREMULTIPLIED;
 
 		std::shared_ptr<gamescope::BackendBlob> ctm;
 		std::shared_ptr<gamescope::BackendBlob> hdr_metadata_blob;
 
-		GamescopeAppTextureColorspace colorspace;
+		std::shared_ptr<gamescope::CAcquireTimelinePoint> acquirePoint;
+
+		GamescopeAppTextureColorspace colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
 
 		bool isYcbcr() const
 		{
@@ -363,8 +372,9 @@ struct FrameInfo_t
 				colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU;
 		}
 
-		uint32_t integerWidth() const { return tex->width() / scale.x; }
-		uint32_t integerHeight() const { return tex->height() / scale.y; }
+		// Reciprocal-scale error can leave the size one pixel short.
+		uint32_t integerWidth() const { return uint32_t( std::lround( tex->width() / double( scale.x ) ) ); }
+		uint32_t integerHeight() const { return uint32_t( std::lround( tex->height() / double( scale.y ) ) ); }
 		vec2_t offsetPixelCenter() const
 		{
 			float x = offset.x + 0.5f / scale.x;
@@ -462,18 +472,20 @@ bool vulkan_init(VkInstance instance, VkSurfaceKHR surface);
 bool vulkan_init_formats(void);
 bool vulkan_make_output();
 
-gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wlr_dmabuf_attributes *pDMA, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb );
-gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_bits( uint32_t width, uint32_t height, uint32_t contentWidth, uint32_t contentHeight, uint32_t drmFormat, CVulkanTexture::createFlags texCreateFlags, void *bits );
-gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb );
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wlr_dmabuf_attributes *pDMA, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb );
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_bits( uint32_t width, uint32_t height, uint32_t contentWidth, uint32_t contentHeight, uint32_t drmFormat, CVulkanTexture::createFlags texCreateFlags, void *bits );
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb );
 
 std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride = nullptr, bool increment = true, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer = nullptr );
 void vulkan_wait( uint64_t ulSeqNo, bool bReset );
-gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer );
+gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer, bool b8bpc = false );
+bool vulkan_ensure_8bpc_output_images();
 gamescope::Rc<CVulkanTexture> vulkan_acquire_screenshot_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace = k_EStreamColorspace_Unknown);
 gamescope::Rc<CVulkanTexture> vulkan_acquire_capture_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace = k_EStreamColorspace_Unknown);
 uint32_t vulkan_get_rgb10_capture_format( void );
 
 void vulkan_present_to_window( void );
+void vulkan_present_wait_shutdown( void );
 
 void vulkan_garbage_collect( void );
 bool vulkan_remake_swapchain( void );
@@ -545,6 +557,8 @@ struct gamescope_color_mgmt_luts
 	bool bHasLut1D = false;
 	uint16_t lut3d[s_nLutEdgeSize3d*s_nLutEdgeSize3d*s_nLutEdgeSize3d*4];
 	uint16_t lut1d[s_nLutSize1d*4];
+	glm::vec3 vScanoutGain{ 1.0f };
+	bool bShaperIdentity = false;
 
 	gamescope::Rc<CVulkanTexture> vk_lut3d;
 	gamescope::Rc<CVulkanTexture> vk_lut1d;
@@ -566,6 +580,8 @@ struct gamescope_color_mgmt_luts
 	{
 		bHasLut1D = false;
 		bHasLut3D = false;
+		vScanoutGain = glm::vec3( 1.0f );
+		bShaperIdentity = false;
 	}
 };
 
@@ -592,22 +608,24 @@ struct VulkanOutput_t
 	VkFence acquireFence;
 
 	uint32_t nOutImage; // swapchain index in nested mode, or ping/pong between two RTs
-	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImages;
-	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImagesPartialOverlay;
-	gamescope::OwningRc<CVulkanTexture> temporaryHackyBlankImage;
+	std::vector<gamescope::PrivateRc<CVulkanTexture>> outputImages;
+	std::vector<gamescope::PrivateRc<CVulkanTexture>> outputImagesPartialOverlay;
+	// Made on first use, by the DRM backend only.
+	std::vector<gamescope::PrivateRc<CVulkanTexture>> outputImages8bpc;
+	gamescope::PrivateRc<CVulkanTexture> temporaryHackyBlankImage;
 
 	uint32_t uOutputFormat = DRM_FORMAT_INVALID;
 	uint32_t uOutputFormatOverlay = DRM_FORMAT_INVALID;
 
-	std::array<gamescope::OwningRc<CVulkanTexture>, 2> pScreenshotTextures;
-	std::array<gamescope::OwningRc<CVulkanTexture>, 2> pCaptureTextures;
+	std::array<gamescope::PrivateRc<CVulkanTexture>, 2> pScreenshotTextures;
+	std::array<gamescope::PrivateRc<CVulkanTexture>, 2> pCaptureTextures;
 
 	// NIS and FSR
-	gamescope::OwningRc<CVulkanTexture> tmpOutput;
+	gamescope::PrivateRc<CVulkanTexture> tmpOutput;
 
 	// NIS
-	gamescope::OwningRc<CVulkanTexture> nisScalerImage;
-	gamescope::OwningRc<CVulkanTexture> nisUsmImage;
+	gamescope::PrivateRc<CVulkanTexture> nisScalerImage;
+	gamescope::PrivateRc<CVulkanTexture> nisUsmImage;
 };
 
 
@@ -619,6 +637,7 @@ enum ShaderType {
 	SHADER_TYPE_EASU,
 	SHADER_TYPE_RCAS,
 	SHADER_TYPE_NIS,
+	SHADER_TYPE_NIS_HDR_LINEAR,
 	SHADER_TYPE_RGB_TO_NV12,
 	SHADER_TYPE_SGSR,
 
@@ -874,7 +893,7 @@ public:
 	{
 		assert(size <= upload_buffer_size);
 
-		m_uploadBufferOffset = align(m_uploadBufferOffset, 16);
+		m_uploadBufferOffset = align(m_uploadBufferOffset, m_uUploadAlignment);
 		if (m_uploadBufferOffset + size > upload_buffer_size)
 		{
 			fprintf(stderr, "Exceeded uploadBufferData\n");
@@ -931,6 +950,7 @@ protected:
 
 	bool m_bSupportsFp16 = false;
 	uint32_t m_uVendorID = 0;
+	uint32_t m_uUploadAlignment = 16;
 	bool m_bHasDrmPrimaryDevId = false;
 	bool m_bSupportsModifiers = false;
 	bool m_bInitialized = false;
@@ -1012,6 +1032,7 @@ public:
 	void copyImage(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst);
 	void copyImageRegions(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst, std::span<const VkImageCopy> regions);
 	void copyBufferToImage(VkBuffer buffer, VkDeviceSize offset, uint32_t stride, gamescope::Rc<CVulkanTexture> dst);
+	void clearImage(gamescope::Rc<CVulkanTexture> dst, const VkClearColorValue &color);
 
 
 	void prepareSrcImage(CVulkanTexture *image);
@@ -1066,7 +1087,7 @@ VkFormat DRMFormatToVulkan( uint32_t nDRMFormat, bool bSrgb );
 bool DRMFormatHasAlpha( uint32_t nDRMFormat );
 uint32_t DRMFormatGetBPP( uint32_t nDRMFormat );
 
-gamescope::OwningRc<CVulkanTexture> vulkan_create_flat_texture( uint32_t width, uint32_t height, uint8_t r, uint8_t g, uint8_t b, uint8_t a );
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_flat_texture( uint32_t width, uint32_t height, uint8_t r, uint8_t g, uint8_t b, uint8_t a );
 
 bool vulkan_supports_hdr10();
 

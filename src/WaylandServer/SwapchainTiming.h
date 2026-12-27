@@ -7,7 +7,7 @@ namespace gamescope
 {
 	struct PresentTimingRoute
 	{
-		// Accessed only under wlserver_lock, including resource destruction.
+		// Accessed only on the Wayland thread, including resource destruction.
 		wl_resource *resource = nullptr;
 		// Predicted scanout of this swapchain's last latched frame. steamcompmgr only.
 		uint64_t last_expected_present_time = 0;
