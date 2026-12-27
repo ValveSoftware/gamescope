@@ -3411,6 +3411,7 @@ namespace gamescope
     }
     void CWaylandInputThread::Wayland_Keyboard_RepeatInfo( wl_keyboard *pKeyboard, int32_t nRate, int32_t nDelay )
     {
+        wlserver_emit( [nRate, nDelay] { wlserver_set_keyboard_repeat_info( nRate, nDelay ); } );
     }
 
     // Relative Pointer
