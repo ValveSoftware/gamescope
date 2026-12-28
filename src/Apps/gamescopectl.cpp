@@ -128,10 +128,10 @@ namespace gamescope
         std::string szArg1 = std::string{ args[0] };
         std::string szArg2 = args.size() == 1 ? "" : std::string{ args[1] };
 
+        const uint32_t uPreviousCommandCount = m_uCommandCount;
         gamescope_private_execute( m_pGamescopePrivate, szArg1.c_str(), szArg2.c_str() );
-        wl_display_roundtrip( m_pDisplay );
 
-        return true;
+        return wl_display_roundtrip( m_pDisplay ) >= 0 && m_uCommandCount != uPreviousCommandCount;
     }
 
     void GamescopeCtl::Wayland_Registry_Global( wl_registry *pRegistry, uint32_t uName, const char *pInterface, uint32_t uVersion )
