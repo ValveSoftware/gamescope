@@ -121,7 +121,7 @@ namespace gamescope
         uint64_t m_ulMinVBlankTime = kDefaultMinVBlankTime;
 
         // The leeway we always apply to our buffer.
-        // 0.3ms by default. (kDefaultVBlankRedZone)
+        // 1.65ms by default. (kDefaultVBlankRedZone)
         uint64_t m_ulVBlankDrawBufferRedZone = kDefaultVBlankRedZone;
 
         // The minimum drawtime to use when we are compositing.
@@ -132,7 +132,7 @@ namespace gamescope
 
         // The rate of decay (as a percentage) of the rolling average -> current draw time
         // 930 = 93%.
-        // 93% by default. (kDefaultVBlankRateOfDecayPercentage)
+        // 98% by default. (kDefaultVBlankRateOfDecayPercentage)
         uint64_t m_ulVBlankRateOfDecayPercentage = kDefaultVBlankRateOfDecayPercentage;
 
         void NudgeThread();

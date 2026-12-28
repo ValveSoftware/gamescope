@@ -437,9 +437,9 @@ namespace gamescope
 			if ( ulDrawTime > s_ulLastOffset )
 				g_VBlankLog.infof( " !! missed vblank " );
 
-			g_VBlankLog.infof( "redZone: %.2fms decayRate: %lu%% - rollingMaxDrawTime: %.2fms lastDrawTime: %.2fms lastOffset: %.2fms - drawTime: %.2fms offset: %.2fms",
+			g_VBlankLog.infof( "redZone: %.2fms decayRate: %.1f%% - rollingMaxDrawTime: %.2fms lastDrawTime: %.2fms lastOffset: %.2fms - drawTime: %.2fms offset: %.2fms",
 				ulRedZone / 1'000'000.0,
-				m_ulVBlankRateOfDecayPercentage,
+				100.0 * m_ulVBlankRateOfDecayPercentage / kVBlankRateOfDecayMax,
 				m_ulRollingMaxDrawTime / 1'000'000.0,
 				s_ulLastDrawTime / 1'000'000.0,
 				s_ulLastOffset / 1'000'000.0,
