@@ -175,7 +175,7 @@ namespace gamescope
         if ( nFd < 0 )
             return -1;
 
-        if ( ftruncate( nFd, uSize ) < 0 )
+        if ( posix_fallocate( nFd, 0, uSize ) != 0 )
         {
             close( nFd );
             return -1;
