@@ -3765,9 +3765,15 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 
 		int nDynamicRefreshHz = g_nDynamicRefreshRate[GetBackend()->GetScreenType()];
 
+		// Keep Steam at the session's requested refresh rate instead of
+		// immediately replacing -r with the panel maximum. The Xwayland
+		// output also uses this rate, so UI presentation stays in cadence.
+		int nSteamRefreshHz = gamescope::ConvertmHzToHz( g_nNestedRefresh );
+		if ( std::find( rates.begin(), rates.end(), nSteamRefreshHz ) == rates.end() )
+			nSteamRefreshHz = int( rates.back() );
 		int nTargetRefreshHz = nDynamicRefreshHz && steamcompmgr_window_should_refresh_switch( pFocus->focusWindow )
 			? nDynamicRefreshHz
-			: int( rates[ rates.size() - 1 ] );
+			: nSteamRefreshHz;
 
 		uint64_t now = get_time_in_nanos();
 
