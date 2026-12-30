@@ -79,6 +79,7 @@
 #include "gpuvis_trace_utils.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cfloat>
 #include <list>
 #include <set>
@@ -2097,16 +2098,37 @@ static int wlsession_open_kms_device( const char *device_name ) {
 	}
 	else
 	{
-		ssize_t n = wlr_session_find_gpus( wlserver.wlr.session, 1, &wlserver.wlr.device );
-		if ( n < 0 )
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 10 );
+		wl_log.infof( "Waiting for a native KMS device" );
+		while ( !wlserver.wlr.device )
 		{
-			wl_log.errorf( "Failed to list GPUs" );
-			return -1;
-		}
-		if ( n == 0 )
-		{
-			wl_log.errorf( "No GPU detected" );
-			return -1;
+			wlr_device *devices[64] = {};
+			ssize_t n = wlr_session_find_gpus( wlserver.wlr.session, 64, devices );
+			if ( n < 0 )
+			{
+				wl_log.errorf( "Failed to list GPUs" );
+				return -1;
+			}
+			for ( ssize_t i = 0; i < n; ++i )
+			{
+				drmVersion *version = drmGetVersion( devices[i]->fd );
+				const bool native = version && strcmp( version->name, "simpledrm" ) != 0;
+				if ( version )
+					drmFreeVersion( version );
+				if ( native && !wlserver.wlr.device )
+					wlserver.wlr.device = devices[i];
+				else
+					wlr_session_close_file( wlserver.wlr.session, devices[i] );
+			}
+			if ( wlserver.wlr.device )
+				break;
+			if ( std::chrono::steady_clock::now() >= deadline )
+			{
+				wl_log.errorf( "No native KMS device appeared within ten seconds" );
+				return -1;
+			}
+			if ( wl_event_loop_dispatch( wlserver.event_loop, 100 ) < 0 && errno != EINTR )
+				return -1;
 		}
 	}
 
@@ -2129,8 +2151,8 @@ void wlsession_close_kms()
 		if ( wlserver.wlr.device )
 		{
 			wl_list_remove( &wlserver.wlr.device_change_listener.link );
+			wlr_session_close_file( wlserver.wlr.session, wlserver.wlr.device );
 		}
-		wlr_session_close_file( wlserver.wlr.session, wlserver.wlr.device );
 		wlserver.wlr.device = nullptr;
 	} );
 }
