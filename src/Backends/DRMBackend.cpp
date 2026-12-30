@@ -5189,7 +5189,13 @@ namespace gamescope
 			else
 			{
 				if ( !SupportsColorManagement() )
+				{
+					// Scanout has no plane LUTs on this backend. Preserve the
+					// same SDR gamut, gamma and night-mode transform whether
+					// a cursor/overlay happens to require composition or not.
+					bNeedsFullComposite |= pFrameInfo->applyOutputColorMgmt;
 					bNeedsFullComposite |= ColorspaceIsHDR( pFrameInfo->layers.get( 0 ).colorspace );
+				}
 			}
 
 			bNeedsFullComposite |= !!(g_uCompositeDebug & CompositeDebugFlag::Heatmap);
