@@ -11770,6 +11770,10 @@ steamcompmgr_main(int argc, char **argv)
 		if ( cv_adaptive_sync_ignore_overlay )
 			nIgnoredOverlayRepaints = 0;
 
+		// Present may wait for a page flip while the input thread keeps running.
+		// Consume only the damage we are about to draw, preserving new input.
+		const bool bNeedsRepaint = hasRepaint.exchange( false );
+
 		for ( auto &iter : g_VirtualConnectorFocuses )
 		{
 			global_focus_t *pPaintFocus = &iter.second;
@@ -11866,13 +11870,13 @@ steamcompmgr_main(int argc, char **argv)
 				{
 					case FlipType::Normal:
 					{
-						bShouldPaint = vblank && ( hasRepaint || hasRepaintNonBasePlane || bCursorRepaint || bForceSyncFlip );
+						bShouldPaint = vblank && ( bNeedsRepaint || hasRepaintNonBasePlane || bCursorRepaint || bForceSyncFlip );
 						break;
 					}
 
 					case FlipType::Async:
 					{
-						bShouldPaint = hasRepaint || bCursorRepaint;
+						bShouldPaint = bNeedsRepaint || bCursorRepaint;
 
 						if ( vblank && !bShouldPaint && hasRepaintNonBasePlane )
 							nIgnoredOverlayRepaints++;
@@ -11882,7 +11886,7 @@ steamcompmgr_main(int argc, char **argv)
 
 					case FlipType::VRR:
 					{
-						bShouldPaint = hasRepaint && bVRRCanFlip;
+						bShouldPaint = bNeedsRepaint && bVRRCanFlip;
 
 						// Content at or above adaptive_sync_cursor_min_fps carries the cursor with its own frames.
 						if ( !bShouldPaint && bCursorRepaint && bVRRCanFlip )
@@ -11960,10 +11964,9 @@ steamcompmgr_main(int argc, char **argv)
 			GetBackend()->OnEndFrame();
 			refresh_overlay_pointer_target();
 
-			if ( hasRepaint )
+			if ( bNeedsRepaint )
 				s_ulLastContentPaintTime = get_time_in_nanos();
 
-			hasRepaint = false;
 			hasRepaintNonBasePlane = false;
 			nIgnoredOverlayRepaints = 0;
 
@@ -11972,9 +11975,13 @@ steamcompmgr_main(int argc, char **argv)
 				script.Manager().CallHook( "OnPostPaint" );
 			}
 		}
-		else if ( bCursorRepaint )
+		else
 		{
-			hasCursorRepaint = true;
+			// Keep damage pending when pacing, VRR or visibility deferred a frame.
+			if ( bNeedsRepaint )
+				hasRepaint = true;
+			if ( bCursorRepaint )
+				hasCursorRepaint = true;
 		}
 
 		publish_mangoapp_snapshot();
