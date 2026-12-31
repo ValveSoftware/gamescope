@@ -802,6 +802,19 @@ inline uint64_t drm_calc_s31_32(float val)
 
 static gamescope::CDRMCRTC *find_crtc_for_connector( struct drm_t *drm, gamescope::CDRMConnector *pConnector )
 {
+	// Prefer the CRTC that already drives this connector, e.g. from a previous DRM
+	// master. Moving a connector to another CRTC needs a full modeset, and external
+	// displays go black until they have locked on to the signal again.
+	if ( pConnector->GetProperties().CRTC_ID )
+	{
+		const uint64_t ulCurrentCRTCId = pConnector->GetProperties().CRTC_ID->GetCurrentValue();
+		for ( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC : drm->crtcs )
+		{
+			if ( pCRTC->GetObjectId() == ulCurrentCRTCId && ( pConnector->GetPossibleCRTCMask() & pCRTC->GetCRTCMask() ) )
+				return pCRTC.get();
+		}
+	}
+
 	for ( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC : drm->crtcs )
 	{
 		if ( pConnector->GetPossibleCRTCMask() & pCRTC->GetCRTCMask() )
