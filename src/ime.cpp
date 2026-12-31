@@ -1,13 +1,17 @@
 #include "ime.hpp"
 #include "wlserver.hpp"
+#include "steamcompmgr.hpp"
 #include "log.hpp"
 
 #include <assert.h>
 #include <unistd.h>
 #include <string.h>
 
+#include <algorithm>
 #include <deque>
+#include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <linux/input-event-codes.h>
@@ -113,6 +117,13 @@ struct wlserver_input_method {
 	struct wl_event_source *ime_release_ime_keypress_event_source;
 
 	uint32_t uFakeTimestamp = 0;
+
+	// Text and actions that wait for the next keymap: one keymap has room for
+	// as many different characters as there are allow_keycodes.
+	std::deque<std::pair<std::string, enum gamescope_input_method_action>> waiting;
+
+	// When the client should have looked up the last key (get_time_in_nanos).
+	uint64_t looked_up_at = 0;
 };
 
 struct wlserver_input_method_manager {
@@ -142,6 +153,17 @@ static xkb_keysym_t keysym_from_ch(uint32_t ch)
 	return xkb_utf32_to_keysym(ch);
 }
 
+// Clients look up the keycodes in the keymap that is there when they get to
+// them, so a keycode must keep its character for as long as the keymap is used.
+static bool needs_next_keymap(struct wlserver_input_method *ime, uint32_t ch)
+{
+	if (ime->keys.size() < allow_keycodes_len)
+		return false;
+
+	xkb_keysym_t keysym = keysym_from_ch(ch);
+	return keysym != XKB_KEY_NoSymbol && std::none_of(ime->keys.begin(), ime->keys.end(), [keysym](const auto& kk) { return kk.keysym == keysym; });
+}
+
 static uint32_t keycode_from_ch(struct wlserver_input_method *ime, uint32_t ch)
 {
 	xkb_keysym_t keysym = keysym_from_ch(ch);
@@ -150,16 +172,10 @@ static uint32_t keycode_from_ch(struct wlserver_input_method *ime, uint32_t ch)
 	}
 
 	// Repeated chars can re-use keycode
-	if (!ime->keys.empty() && ime->keys.back().keysym == keysym)
+	for (const auto& kk : ime->keys)
 	{
-		return ime->keys.back().keycode;
-	}
-
-	if (ime->keys.size() >= allow_keycodes_len) {
-		// TODO: maybe use keycodes above KEY_MAX?
-		ime_log.errorf("Key codes wrapped within 100ms!");
-		ime->keys.pop_front();
-		// FALLTHROUGH and allow re-use (oldest key probably fine anyway)
+		if (kk.keysym == keysym)
+			return kk.keycode;
 	}
 
 	uint32_t keycode = allow_keycodes[ime->next_keycode_index++ % allow_keycodes_len];
@@ -260,6 +276,16 @@ static struct xkb_keymap *generate_keymap(struct wlserver_input_method *ime)
 	free(str);
 
 	return keymap;
+}
+
+// For how long the keymap has to stay after more keys were pressed. There is no
+// sign of when the client has looked them up. Chromium takes 2 ms for each when
+// it has nothing else to do, so a long text needs more than the 100 ms.
+static int keymap_timeout(struct wlserver_input_method *ime, size_t presses)
+{
+	const uint64_t now = get_time_in_nanos();
+	ime->looked_up_at = std::max(ime->looked_up_at, now) + presses * 10'000'000;
+	return (ime->looked_up_at - now) / 1'000'000 + 100 /* ms */;
 }
 
 static int release_key_if_needed(void *data)
@@ -366,6 +392,11 @@ static bool try_type_keysym(struct wlserver_input_method *ime, xkb_keysym_t keys
 
 void type_text(struct wlserver_input_method *ime, const char *text)
 {
+	if (!ime->waiting.empty()) {
+		ime->waiting.emplace_back(text, GAMESCOPE_INPUT_METHOD_ACTION_NONE);
+		return;
+	}
+
 	// If possible, try to type the character without switching the keymap
 	// ...unless we're already using a fancy keymap
 	if (utf8_size(text) == 1 && text[1] == '\0' && ime->keys.empty()) {
@@ -377,7 +408,13 @@ void type_text(struct wlserver_input_method *ime, const char *text)
 
 	std::vector<xkb_keycode_t> keycodes;
 	while (text[0] != '\0') {
+		const char *rest = text;
 		uint32_t ch = utf8_decode(&text);
+
+		if (needs_next_keymap(ime, ch)) {
+			ime->waiting.emplace_back(rest, GAMESCOPE_INPUT_METHOD_ACTION_NONE);
+			break;
+		}
 
 		xkb_keycode_t keycode = keycode_from_ch(ime, ch);
 		if (keycode == XKB_KEYCODE_INVALID) {
@@ -406,13 +443,18 @@ void type_text(struct wlserver_input_method *ime, const char *text)
 	}
 
 	// Reset keymap when we're idle for a while
-	wl_event_source_timer_update(ime->ime_reset_ime_keyboard_event_source, 100 /* ms */);
+	wl_event_source_timer_update(ime->ime_reset_ime_keyboard_event_source, keymap_timeout(ime, keycodes.size()));
 }
 
 void perform_action(struct wlserver_input_method *ime, enum gamescope_input_method_action action)
 {
 	if (actions.count(action) == 0) {
 		ime_log.errorf("unsupported action %d", action);
+		return;
+	}
+
+	if (!ime->waiting.empty()) {
+		ime->waiting.emplace_back("", action);
 		return;
 	}
 
@@ -439,7 +481,7 @@ void perform_action(struct wlserver_input_method *ime, enum gamescope_input_meth
 	press_key(ime, key.keycode);
 
 	// Reset keymap when we're idle for a while
-	wl_event_source_timer_update(ime->ime_reset_ime_keyboard_event_source, 100 /* ms */);
+	wl_event_source_timer_update(ime->ime_reset_ime_keyboard_event_source, keymap_timeout(ime, 1));
 }
 
 static void ime_handle_commit(struct wl_client *client, struct wl_resource *ime_resource, uint32_t serial)
@@ -464,8 +506,9 @@ static void ime_handle_commit(struct wl_client *client, struct wl_resource *ime_
 	// Steam's virtual keyboard is based on XTest and relies on the keymap to
 	// be reset. However, resetting it immediately is racy: clients will
 	// interpret the keycodes we've just sent with the new keymap. To
-	// workaround these issues, wait for a bit before resetting the keymap.
-	wl_event_source_timer_update(ime->manager->ime_reset_keyboard_event_source, 100 /* ms */);
+	// workaround these issues, wait for a bit before resetting the keymap, and
+	// longer than for the end of the IME's own one, which may have more to type.
+	wl_event_source_timer_update(ime->manager->ime_reset_keyboard_event_source, keymap_timeout(ime, 0) + 20 /* ms */);
 }
 
 static void ime_handle_set_string(struct wl_client *client, struct wl_resource *ime_resource, const char *text)
@@ -560,6 +603,17 @@ static int reset_ime_keyboard(void *data)
 	release_key_if_needed(ime);
 	ime->keys.clear();
 	ime->next_keycode_index = 0;  // preserve old behavior; could just let this keep going
+
+	if (!ime->waiting.empty()) {
+		auto waiting = std::exchange(ime->waiting, {});
+		for (const auto& [text, action] : waiting) {
+			if (action == GAMESCOPE_INPUT_METHOD_ACTION_NONE)
+				type_text(ime, text.c_str());
+			else
+				perform_action(ime, action);
+		}
+		wl_event_source_timer_update(ime->manager->ime_reset_keyboard_event_source, keymap_timeout(ime, 0) + 20 /* ms */);
+	}
 
 	return 0;
 }
