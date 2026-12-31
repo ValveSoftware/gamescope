@@ -1230,7 +1230,7 @@ uint64_t g_uCurrentBasePlaneCommitID = 0;
 uint32_t g_uCurrentBasePlaneAppID = 0;
 bool g_bCurrentBasePlaneIsFifo = false;
 
-static int g_nSteamCompMgrTargetFPS = 0;
+static std::atomic<int> g_nSteamCompMgrTargetFPS{ 0 };
 // Limit requested with --framerate-limit. Used whenever no refresh cycle override sets the FPS cap.
 static int g_nSteamCompMgrBaseTargetFPS = 0;
 static uint64_t g_uDynamicRefreshEqualityTime = 0;
@@ -1252,17 +1252,11 @@ static void _update_app_target_refresh_cycle()
 	int target_fps = g_nCombinedAppRefreshCycleOverride[type];
 
 	g_nDynamicRefreshRate[ type ] = 0;
-	g_nSteamCompMgrTargetFPS = g_nSteamCompMgrBaseTargetFPS;
+	const int nEffectiveFPS = target_fps && g_nCombinedAppRefreshCycleChangeFPS[ type ] ? target_fps : g_nSteamCompMgrBaseTargetFPS;
+	g_nSteamCompMgrTargetFPS.store( nEffectiveFPS, std::memory_order_relaxed );
 
 	if ( !target_fps )
-	{
 		return;
-	}
-
-	if ( g_nCombinedAppRefreshCycleChangeFPS[ type ] )
-	{
-		g_nSteamCompMgrTargetFPS = target_fps;
-	}
 
 	if ( g_nCombinedAppRefreshCycleChangeRefresh[ type ] )
 	{
@@ -7710,13 +7704,16 @@ static bool steamcompmgr_should_vblank_window( bool bShouldLimitFPS, uint64_t vb
 	bool bSendCallback = true;
 
 	int nRefreshHz = gamescope::ConvertmHzToHz( g_nNestedRefresh ? g_nNestedRefresh : g_nOutputRefresh );
-	int nTargetFPS = g_nSteamCompMgrTargetFPS;
+	// The Wayland thread can update the limit while this callback is being scheduled.
+	const int nTargetFPS = g_nSteamCompMgrTargetFPS.load( std::memory_order_relaxed );
+	if ( !bShouldLimitFPS || nTargetFPS <= 0 )
+		return true;
 
 	if ( GetBackend()->GetCurrentConnector() && GetBackend()->GetCurrentConnector()->IsVRRActive() )
 	{
-		bool bCloseEnough = std::abs( g_nSteamCompMgrTargetFPS - nRefreshHz ) < 2;
+		bool bCloseEnough = std::abs( nTargetFPS - nRefreshHz ) < 2;
 
-		if ( g_nSteamCompMgrTargetFPS && bShouldLimitFPS && w && !bCloseEnough )
+		if ( w && !bCloseEnough )
 		{
 			uint64_t schedule = w->last_commit_first_latch_time + g_SteamCompMgrLimitedAppRefreshCycle;
 
@@ -7733,7 +7730,7 @@ static bool steamcompmgr_should_vblank_window( bool bShouldLimitFPS, uint64_t vb
 	}
 	else
 	{
-		if ( g_nSteamCompMgrTargetFPS && bShouldLimitFPS && nRefreshHz > nTargetFPS )
+		if ( nRefreshHz > nTargetFPS )
 		{
 			int nVblankDivisor = nRefreshHz / nTargetFPS;
 
@@ -11531,12 +11528,10 @@ steamcompmgr_main(int argc, char **argv)
 			int nRealRefreshmHz = g_nNestedRefresh ? g_nNestedRefresh : g_nOutputRefresh;
 			g_SteamCompMgrAppRefreshCycle = gamescope::mHzToRefreshCycle( nRealRefreshmHz );
 			g_SteamCompMgrLimitedAppRefreshCycle = g_SteamCompMgrAppRefreshCycle;
-			if ( g_nSteamCompMgrTargetFPS )
+			const int nRealRefreshHz = gamescope::ConvertmHzToHz( nRealRefreshmHz );
+			const int nTargetFPS = std::min( g_nSteamCompMgrTargetFPS.load( std::memory_order_relaxed ), nRealRefreshHz );
+			if ( nTargetFPS > 0 )
 			{
-				int nRealRefreshHz = gamescope::ConvertmHzToHz( nRealRefreshmHz );
-				int nTargetFPS = g_nSteamCompMgrTargetFPS;
-				nTargetFPS = std::min<int>( nTargetFPS, nRealRefreshHz );
-
 				if ( GetBackend()->GetCurrentConnector() && GetBackend()->GetCurrentConnector()->IsVRRActive() )
 				{
 					g_SteamCompMgrLimitedAppRefreshCycle = gamescope::mHzToRefreshCycle( gamescope::ConvertHztomHz( nTargetFPS ) );
